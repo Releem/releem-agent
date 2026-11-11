@@ -50,7 +50,7 @@ jobs:
   # Build matrix based on workflow_dispatch inputs or schedule
   # -----------------------------------------------------------------
   prepare-matrix:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     outputs:
       os_matrix: ${{ steps.matrix.outputs.os_matrix }}
       db_matrix: ${{ steps.matrix.outputs.db_matrix }}
@@ -83,7 +83,7 @@ jobs:
   # -----------------------------------------------------------------
   test-linux:
     needs: prepare-matrix
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 60
 
     strategy:
@@ -140,7 +140,7 @@ jobs:
   # -----------------------------------------------------------------
   test-windows:
     needs: prepare-matrix
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 90
 
     strategy:
@@ -191,7 +191,7 @@ jobs:
   # -----------------------------------------------------------------
   test-summary:
     needs: [test-linux, test-windows]
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     if: always()
     steps:
       - name: Check results
