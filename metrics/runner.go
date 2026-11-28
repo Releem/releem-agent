@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Releem/mysqlconfigurer/config"
+	"github.com/Releem/mysqlconfigurer/metrics/mysql/querycollect"
 	"github.com/Releem/mysqlconfigurer/models"
 	"github.com/Releem/mysqlconfigurer/tasks"
 	"github.com/Releem/mysqlconfigurer/utils"
@@ -117,6 +118,8 @@ func RunWorker(gatherers map[string][]models.MetricsGatherer, repeaters models.M
 					logger.Error("Sending query metrics failed: ", err)
 					return
 				}
+				// Digest texts of prepared statements are sent only once.
+				querycollect.ConfirmHourlySent()
 				logger.Info("* Database metrics for Query Analytics are saved...")
 			}()
 		case <-CollectSampleQueries.C:

@@ -1,0 +1,255 @@
+package querycollect
+
+import (
+	"encoding/binary"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Releem/mysqlconfigurer/metrics/mysql/ebpf/protocol"
+)
+
+func fixedClock() func() time.Time {
+	t := time.Unix(1_700_000_000, 0)
+	return func() time.Time { t = t.Add(time.Millisecond); return t }
+}
+
+func handshake(db string) []byte {
+	caps := uint32(protocol.ClientProtocol41 | protocol.ClientSecureConnection | protocol.ClientConnectWithDB)
+	p := make([]byte, 32)
+	binary.LittleEndian.PutUint32(p, caps)
+	p = append(p, "app\x00"...)
+	p = append(p, 0)
+	p = append(p, db...)
+	return append(p, 0)
+}
+
+func execPacket(stmt uint32, v int32) []byte {
+	p := []byte{protocol.ComStmtExecute, 0, 0, 0, 0, 0, 1, 0, 0, 0}
+	binary.LittleEndian.PutUint32(p[1:], stmt)
+	p = append(p, 0x00, 1, protocol.TypeLong, 0)
+	b := make([]byte, 4)
+	binary.LittleEndian.PutUint32(b, uint32(v))
+	return append(p, b...)
+}
+
+func (a *Aggregator) run(evs ...Event) {
+	for _, e := range evs {
+		a.Handle(e)
+	}
+}
+
+func prepareEvents(fd, stmt uint32, text string) []Event {
+	return []Event{
+		{Type: EvRequest, FD: fd, Payload: append([]byte{protocol.ComStmtPrepare}, text...)},
+		{Type: EvComplete, FD: fd, Cmd: protocol.ComStmtPrepare, StmtID: stmt, NumParams: uint16(strings.Count(text, "?"))},
+	}
+}
+
+func execEvents(fd, stmt uint32, v int32, dur time.Duration, status uint8) []Event {
+	return []Event{
+		{Type: EvRequest, FD: fd, Payload: execPacket(stmt, v)},
+		{Type: EvComplete, FD: fd, Cmd: protocol.ComStmtExecute, StmtID: stmt, DurationNs: uint64(dur), Status: status},
+	}
+}
+
+func TestPreparedStatementFlow(t *testing.T) {
+	a := newAggregator(fixedClock())
+	a.run(Event{Type: EvConnNew, FD: 10}, Event{Type: EvHandshake, FD: 10, Payload: handshake("shop")})
+	a.run(prepareEvents(10, 1, "SELECT * FROM orders WHERE id = ?")...)
+	a.run(execEvents(10, 1, 5, 2*time.Millisecond, 0)...)
+	a.run(execEvents(10, 1, 42, 9*time.Millisecond, 0)...)
+	a.run(execEvents(10, 1, 7, 1*time.Millisecond, 1)...)
+
+	rows := a.Rows(true)
+	if len(rows) != 1 {
+		t.Fatalf("rows: %+v", rows)
+	}
+	r := rows[0]
+	if r.Schema != "shop" || r.Calls != 3 || r.Errors != 1 || r.SumUs != 12000 || r.MaxUs != 9000 || r.AvgUs != 4000 {
+		t.Fatalf("stats: %+v", r)
+	}
+	if r.Digest != "SELECT * FROM `orders` WHERE `id` = ?" || !r.SendText {
+		t.Fatalf("digest: %q %v", r.Digest, r.SendText)
+	}
+	if r.Example != "SELECT * FROM orders WHERE id = 42" {
+		t.Fatalf("example: %q", r.Example)
+	}
+	if !strings.HasPrefix(r.QueryID, QueryIDPrefix) || len(r.QueryID) != len(QueryIDPrefix)+16 {
+		t.Fatalf("query id: %q", r.QueryID)
+	}
+
+	// Text stays pending until confirmed; then it is not sent again.
+	if rows := a.Rows(true); !rows[0].SendText {
+		t.Fatal("unconfirmed text must be re-sent")
+	}
+	a.ConfirmSent()
+	rows = a.Rows(true)
+	if rows[0].SendText || rows[0].Digest != "" {
+		t.Fatal("confirmed text must not be re-sent")
+	}
+	if rows[0].Example != "" {
+		t.Fatal("hourly rows reset the slowest example")
+	}
+
+	h := a.Histogram()
+	if h.Count != 3 || h.SumUs != 12000 {
+		t.Fatalf("histogram: %+v", h)
+	}
+}
+
+func TestSchemaChangesSplitDigests(t *testing.T) {
+	a := newAggregator(fixedClock())
+	a.run(Event{Type: EvHandshake, FD: 1, Payload: handshake("a")})
+	a.run(prepareEvents(1, 1, "select 1 from t where x = ?")...)
+	a.run(execEvents(1, 1, 1, time.Millisecond, 0)...)
+	a.run(Event{Type: EvRequest, FD: 1, Payload: append([]byte{protocol.ComInitDB}, "b"...)},
+		Event{Type: EvComplete, FD: 1, Cmd: protocol.ComInitDB})
+	a.run(execEvents(1, 1, 1, time.Millisecond, 0)...)
+	a.run(Event{Type: EvRequest, FD: 1, Payload: append([]byte{protocol.ComQuery}, "USE c"...)},
+		Event{Type: EvComplete, FD: 1, Cmd: protocol.ComQuery, DurationNs: 1000})
+	a.run(execEvents(1, 1, 1, time.Millisecond, 0)...)
+	schemas := map[string]bool{}
+	for _, r := range a.Rows(false) {
+		schemas[r.Schema] = true
+	}
+	if len(schemas) != 3 || !schemas["a"] || !schemas["b"] || !schemas["c"] {
+		t.Fatalf("schemas: %v", schemas)
+	}
+	// COM_QUERY executions count in the global histogram too.
+	if h := a.Histogram(); h.Count != 4 {
+		t.Fatalf("histogram count %d", h.Count)
+	}
+}
+
+func TestPreExistingConnectionIsResolved(t *testing.T) {
+	a := newAggregator(fixedClock())
+	// No handshake, no PREPARE: the connection existed before the agent.
+	a.run(execEvents(20, 5, 3, 4*time.Millisecond, 0)...)
+	a.run(execEvents(20, 5, 8, 6*time.Millisecond, 0)...)
+	if len(a.Rows(false)) != 0 {
+		t.Fatal("unresolved executions must not be reported yet")
+	}
+	us := a.Unresolved()
+	if len(us) != 1 || !us[0].NeedSchema || len(us[0].StmtIDs) != 1 || us[0].StmtIDs[0] != 5 {
+		t.Fatalf("unresolved: %+v", us)
+	}
+	a.ApplyResolutions([]Resolution{{PID: 0, FD: 20, Found: true, Schema: "shop",
+		StmtTexts: map[uint32]string{5: "SELECT name FROM users WHERE id = ?"}}})
+	rows := a.Rows(true)
+	if len(rows) != 1 || rows[0].Calls != 2 || rows[0].Schema != "shop" {
+		t.Fatalf("rows: %+v", rows)
+	}
+	if rows[0].Example != "SELECT name FROM users WHERE id = 8" {
+		t.Fatalf("example: %q", rows[0].Example)
+	}
+	if len(a.Unresolved()) != 0 {
+		t.Fatal("nothing left to resolve")
+	}
+	// Later executions go straight to the digest.
+	a.run(execEvents(20, 5, 1, time.Millisecond, 0)...)
+	if rows := a.Rows(false); rows[0].Calls != 3 {
+		t.Fatalf("calls %d", rows[0].Calls)
+	}
+}
+
+func TestUnresolvedGoesToUnknownRow(t *testing.T) {
+	a := newAggregator(fixedClock())
+	a.run(execEvents(30, 9, 1, time.Millisecond, 0)...)
+	for i := 0; i < resolveAttempts; i++ {
+		a.ApplyResolutions([]Resolution{{FD: 30, Found: true, Schema: "x"}})
+	}
+	rows := a.Rows(false)
+	if len(rows) != 1 || rows[0].QueryID != QueryIDPrefix+"unknown" || rows[0].Calls != 1 {
+		t.Fatalf("rows: %+v", rows)
+	}
+}
+
+func TestCloseAndOpaque(t *testing.T) {
+	a := newAggregator(fixedClock())
+	a.run(Event{Type: EvHandshake, FD: 1, Payload: handshake("s")})
+	a.run(prepareEvents(1, 1, "select ?")...)
+	a.run(Event{Type: EvRequest, FD: 1, Payload: []byte{protocol.ComStmtClose, 1, 0, 0, 0}})
+	a.run(execEvents(1, 1, 1, time.Millisecond, 0)...) // unknown again after close
+	if len(a.Rows(false)) != 0 {
+		t.Fatal("closed statement must be forgotten")
+	}
+	a.run(Event{Type: EvOpaque, FD: 2})
+	if a.Histogram().OpaqueConnections != 1 {
+		t.Fatal("opaque connection not counted")
+	}
+	a.run(Event{Type: EvConnClose, FD: 2})
+	if a.Histogram().OpaqueConnections != 0 {
+		t.Fatal("closed opaque connection still counted")
+	}
+}
+
+func TestDigestLimit(t *testing.T) {
+	a := newAggregator(fixedClock())
+	a.run(Event{Type: EvHandshake, FD: 1, Payload: handshake("s")})
+	for i := 0; i < MaxDigests+10; i++ {
+		id := uint32(i + 1)
+		a.run(prepareEvents(1, id, "select c"+itoa(i)+" from t where x = ?")...)
+		a.run(execEvents(1, id, 1, time.Microsecond*100, 0)...)
+	}
+	rows := a.Rows(false)
+	if len(rows) != MaxDigests+1 {
+		t.Fatalf("rows %d", len(rows))
+	}
+	var other *Row
+	for i := range rows {
+		if rows[i].QueryID == QueryIDPrefix+"other" {
+			other = &rows[i]
+		}
+	}
+	if other == nil || other.Calls != 10 {
+		t.Fatalf("other row: %+v", other)
+	}
+}
+
+func TestHourlyRowsShape(t *testing.T) {
+	a := newAggregator(fixedClock())
+	a.run(Event{Type: EvHandshake, FD: 1, Payload: handshake("s")})
+	a.run(prepareEvents(1, 1, "select * from t where id = ?")...)
+	a.run(execEvents(1, 1, 3, time.Millisecond, 0)...)
+	rows := a.Rows(true)
+	psi := map[uint64]*PreparedInstance{rows[0].Key: {Sums: make([]uint64, len(SumColumns))}}
+	psi[rows[0].Key].Sums[5] = 77 // SUM_ROWS_EXAMINED
+	out := HourlyRows(rows, psi)
+	v := out[0]
+	for _, k := range append([]string{"schema_name", "query_id", "query", "query_text", "calls", "avg_time_us", "sum_time_us", "FIRST_SEEN", "LAST_SEEN"}, SumColumns...) {
+		if _, ok := v[k]; !ok {
+			t.Errorf("missing key %s", k)
+		}
+	}
+	if v["SUM_ROWS_EXAMINED"].(uint64) != 77 || v["calls"].(int) != 1 {
+		t.Fatalf("values: %+v", v)
+	}
+	m := MinuteRows(rows)[0]
+	if len(m) != 5 || m["sum_time_us"].(int) != 1000 {
+		t.Fatalf("minute row: %+v", m)
+	}
+}
+
+func TestBucketIndexMatchesPerformanceSchema(t *testing.T) {
+	// Bounds read from events_statements_histogram_global on MySQL 8.4.
+	cases := []struct {
+		ns   uint64
+		want int
+	}{
+		{0, 0}, {9999, 0}, {10000, 1}, {10471, 1}, {10472, 2}, {100000, 51}, {1000000, 101},
+		{9120108393559, 448}, {9120108393560, 449}, {1 << 62, 449},
+	}
+	for _, c := range cases {
+		if got := BucketIndex(c.ns); got != c.want {
+			t.Errorf("BucketIndex(%d) = %d, want %d", c.ns, got, c.want)
+		}
+	}
+	h := map[uint16]uint64{uint16(BucketIndex(1_000_000)): 99, uint16(BucketIndex(50_000_000)): 1}
+	if q := Quantile(h, 0.5); q < 1000 || q > 1050 {
+		t.Fatalf("p50 %f", q)
+	}
+	if q := Quantile(h, 0.999); q < 47000 || q > 53000 {
+		t.Fatalf("p99.9 %f", q)
+	}
+}

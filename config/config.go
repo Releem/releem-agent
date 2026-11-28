@@ -72,6 +72,11 @@ type Config struct {
 	BackupSpaceBuffer   float64 `hcl:"backup_space_buffer"`
 	OnlineDDLTestSchema string  `hcl:"online_ddl_test_schema"`
 	DisableSpaceChecks  bool    `hcl:"disable_space_checks"`
+
+	// EbpfQueryCollection enables eBPF collection of statement timings and
+	// prepared statements on supported local MySQL/MariaDB hosts. When it is
+	// off or unsupported the agent uses performance_schema only.
+	EbpfQueryCollection bool `hcl:"ebpf_query_collection"`
 }
 
 func LoadConfig(filename string, logger logging.Logger) (*Config, error) {

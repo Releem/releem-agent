@@ -1,0 +1,652 @@
+// Package querycollect turns MySQL protocol events captured by eBPF into
+// per-digest statistics for prepared statements and a latency histogram of
+// all statements, and renders them into the agent payload.
+package querycollect
+
+import (
+	"encoding/hex"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/Releem/mysqlconfigurer/metrics/mysql/digest"
+	"github.com/Releem/mysqlconfigurer/metrics/mysql/ebpf/protocol"
+)
+
+// Event types sent by the tracer.
+const (
+	EvRequest   = 1 // a client command with its payload (selected commands)
+	EvComplete  = 2 // the first response packet of a command
+	EvConnClose = 3
+	EvHandshake = 4 // handshake response payload
+	EvConnNew   = 5 // connection accepted
+	EvOpaque    = 6 // TLS or compressed connection, not parsed
+)
+
+// Event is one record from the tracer.
+type Event struct {
+	Type       uint8
+	Cmd        uint8
+	Status     uint8 // 0 ok, 1 error packet
+	PID        uint32
+	FD         uint32
+	StmtID     uint32
+	NumParams  uint16
+	DurationNs uint64
+	Payload    []byte // the command packet payload, starting with the command byte
+}
+
+const (
+	// MaxDigests bounds the digest table; executions of new digests beyond
+	// it are counted in the prepared_other row.
+	MaxDigests = 5000
+	// maxStmtText caps the stored PREPARE text.
+	maxStmtText = 16 * 1024
+	// resolveAttempts is how many resolver passes an unknown statement gets
+	// before its executions are moved to prepared_unknown.
+	resolveAttempts = 30
+
+	otherKey   uint64 = 0
+	unknownKey uint64 = 1
+)
+
+// QueryIDPrefix marks prepared-statement rows in DB.Queries.
+const QueryIDPrefix = "prepared_"
+
+type connKey struct{ pid, fd uint32 }
+
+type stmt struct {
+	known     bool
+	text      []byte // original PREPARE text
+	digest    string
+	numParams int
+	types     []protocol.ParamType
+	longData  bool
+
+	// cached digest key for the schema it was last executed in
+	keySchema string
+	key       uint64
+
+	// executions while the text or the schema is still unknown
+	pending   stats
+	attempts  int
+	slowRaw   []byte // payload of the slowest pending execution
+	slowRawNs uint64
+}
+
+type stats struct {
+	calls, errors uint64
+	sumNs, maxNs  uint64
+	first, last   time.Time
+	hist          sparseHist
+}
+
+func (s *stats) add(durNs uint64, failed bool, now time.Time) {
+	if s.hist == nil {
+		s.hist = sparseHist{}
+	}
+	s.calls++
+	if failed {
+		s.errors++
+	}
+	s.sumNs += durNs
+	if durNs > s.maxNs {
+		s.maxNs = durNs
+	}
+	if s.first.IsZero() {
+		s.first = now
+	}
+	s.last = now
+	s.hist.add(durNs)
+}
+
+func (s *stats) merge(o *stats) {
+	if o.calls == 0 {
+		return
+	}
+	if s.hist == nil {
+		s.hist = sparseHist{}
+	}
+	s.calls += o.calls
+	s.errors += o.errors
+	s.sumNs += o.sumNs
+	if o.maxNs > s.maxNs {
+		s.maxNs = o.maxNs
+	}
+	if s.first.IsZero() || (!o.first.IsZero() && o.first.Before(s.first)) {
+		s.first = o.first
+	}
+	if o.last.After(s.last) {
+		s.last = o.last
+	}
+	for k, v := range o.hist {
+		s.hist[k] += v
+	}
+}
+
+type conn struct {
+	schema      string
+	schemaKnown bool
+	caps        uint32
+	capsKnown   bool
+	opaque      bool
+	pendingCmd  uint8
+	pendingReq  []byte
+	stmts       map[uint32]*stmt
+}
+
+type example struct {
+	durNs uint64
+	sql   string
+}
+
+type entry struct {
+	schema      string
+	digest      string
+	st          stats
+	textSent    bool
+	textPending bool
+	slow        example
+}
+
+// Aggregator is safe for concurrent use.
+type Aggregator struct {
+	mu      sync.Mutex
+	now     func() time.Time
+	since   time.Time
+	conns   map[connKey]*conn
+	digests map[uint64]*entry
+
+	hist       sparseHist
+	histCount  uint64
+	histSumNs  uint64
+	opaque     map[connKey]struct{}
+	opaqueSeen uint64
+	lost       uint64
+	buf        []byte
+}
+
+// NewAggregator returns an empty aggregator.
+func NewAggregator() *Aggregator {
+	return newAggregator(time.Now)
+}
+
+func newAggregator(now func() time.Time) *Aggregator {
+	return &Aggregator{
+		now:     now,
+		since:   now(),
+		conns:   map[connKey]*conn{},
+		digests: map[uint64]*entry{},
+		hist:    sparseHist{},
+		opaque:  map[connKey]struct{}{},
+		buf:     make([]byte, 0, 4096),
+	}
+}
+
+// SetLostEvents records the number of executions the kernel saw but could
+// not deliver.
+func (a *Aggregator) SetLostEvents(n uint64) {
+	a.mu.Lock()
+	a.lost = n
+	a.mu.Unlock()
+}
+
+func (a *Aggregator) conn(k connKey) *conn {
+	c := a.conns[k]
+	if c == nil {
+		c = &conn{stmts: map[uint32]*stmt{}}
+		a.conns[k] = c
+	}
+	return c
+}
+
+// Handle processes one event.
+func (a *Aggregator) Handle(ev Event) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	k := connKey{ev.PID, ev.FD}
+	switch ev.Type {
+	case EvConnNew:
+		delete(a.opaque, k)
+		a.conns[k] = &conn{stmts: map[uint32]*stmt{}}
+	case EvConnClose:
+		a.dropConn(k)
+	case EvOpaque:
+		c := a.conn(k)
+		if !c.opaque {
+			c.opaque = true
+			a.opaque[k] = struct{}{}
+			a.opaqueSeen++
+		}
+	case EvHandshake:
+		a.handshake(k, ev.Payload)
+	case EvRequest:
+		a.request(k, ev)
+	case EvComplete:
+		a.complete(k, ev)
+	}
+}
+
+func (a *Aggregator) dropConn(k connKey) {
+	c := a.conns[k]
+	if c != nil {
+		// Executions of statements that were never resolved go to the
+		// unknown row instead of being lost.
+		for _, s := range c.stmts {
+			a.flushPending(c, s, true)
+		}
+	}
+	delete(a.conns, k)
+	delete(a.opaque, k)
+}
+
+func (a *Aggregator) handshake(k connKey, p []byte) {
+	c := &conn{stmts: map[uint32]*stmt{}}
+	a.conns[k] = c
+	r, err := protocol.ParseHandshakeResponse(p)
+	if err != nil {
+		return
+	}
+	c.caps, c.capsKnown = r.Capabilities, true
+	if r.SSLRequest || r.Capabilities&(protocol.ClientCompress|protocol.ClientZstdCompression) != 0 {
+		c.opaque = true
+		if _, ok := a.opaque[k]; !ok {
+			a.opaque[k] = struct{}{}
+			a.opaqueSeen++
+		}
+		return
+	}
+	c.schema, c.schemaKnown = schemaOrNull(r.DB), true
+}
+
+func schemaOrNull(s string) string {
+	if s == "" {
+		return "NULL"
+	}
+	return s
+}
+
+func (a *Aggregator) request(k connKey, ev Event) {
+	c := a.conn(k)
+	if len(ev.Payload) == 0 {
+		return
+	}
+	switch ev.Payload[0] {
+	case protocol.ComStmtClose:
+		if id, ok := protocol.StmtID(ev.Payload); ok {
+			if s := c.stmts[id]; s != nil {
+				a.flushPending(c, s, true)
+			}
+			delete(c.stmts, id)
+		}
+		return
+	case protocol.ComStmtSendLongData:
+		if id, ok := protocol.StmtID(ev.Payload); ok {
+			if s := c.stmts[id]; s != nil {
+				s.longData = true
+			}
+		}
+		return
+	case protocol.ComQuit:
+		a.dropConn(k)
+		return
+	}
+	c.pendingCmd = ev.Payload[0]
+	c.pendingReq = append(c.pendingReq[:0], ev.Payload...)
+}
+
+func (a *Aggregator) complete(k connKey, ev Event) {
+	now := a.now()
+	failed := ev.Status != 0
+	if ev.Cmd == protocol.ComQuery || ev.Cmd == protocol.ComStmtExecute {
+		a.hist.add(ev.DurationNs)
+		a.histCount++
+		a.histSumNs += ev.DurationNs
+	}
+	c := a.conn(k)
+	var req []byte
+	if c.pendingCmd == ev.Cmd {
+		req = c.pendingReq
+	}
+	c.pendingCmd = 0
+	switch ev.Cmd {
+	case protocol.ComInitDB:
+		if !failed && len(req) > 1 {
+			c.schema, c.schemaKnown = string(req[1:]), true
+		}
+	case protocol.ComQuery:
+		if !failed && len(req) > 1 {
+			if q, err := protocol.QueryText(req, c.caps, c.capsKnown); err == nil {
+				if db := protocol.UseSchema(q); db != "" {
+					c.schema, c.schemaKnown = db, true
+				}
+			}
+		}
+	case protocol.ComChangeUser, protocol.ComResetConnection:
+		if !failed {
+			for _, s := range c.stmts {
+				a.flushPending(c, s, true)
+			}
+			c.stmts = map[uint32]*stmt{}
+			if ev.Cmd == protocol.ComChangeUser {
+				// The new default schema is not parsed; ask the resolver.
+				c.schemaKnown = false
+			}
+		}
+	case protocol.ComStmtPrepare:
+		if !failed && len(req) > 1 {
+			a.prepare(c, ev.StmtID, int(ev.NumParams), req[1:])
+		}
+	case protocol.ComStmtExecute:
+		a.execute(c, ev, req, failed, now)
+	}
+}
+
+func (a *Aggregator) prepare(c *conn, id uint32, numParams int, text []byte) {
+	if len(text) > maxStmtText {
+		text = text[:maxStmtText]
+	}
+	s := &stmt{known: true, numParams: numParams, text: append([]byte(nil), text...)}
+	a.buf = digest.Normalize(a.buf[:0], s.text)
+	s.digest = string(a.buf)
+	if old := c.stmts[id]; old != nil {
+		a.flushPending(c, old, true)
+	}
+	c.stmts[id] = s
+}
+
+func (a *Aggregator) execute(c *conn, ev Event, req []byte, failed bool, now time.Time) {
+	id := ev.StmtID
+	if id == 0 && len(req) >= 5 {
+		id, _ = protocol.StmtID(req)
+	}
+	s := c.stmts[id]
+	if s == nil {
+		s = &stmt{}
+		c.stmts[id] = s
+	}
+	if !s.known || !c.schemaKnown {
+		s.pending.add(ev.DurationNs, failed, now)
+		if ev.DurationNs > s.slowRawNs && len(req) > 0 && !s.longData {
+			s.slowRawNs = ev.DurationNs
+			s.slowRaw = append(s.slowRaw[:0], req...)
+		}
+		s.longData = false
+		return
+	}
+	e := a.entryFor(c, s)
+	e.st.add(ev.DurationNs, failed, now)
+	if ev.DurationNs > e.slow.durNs || s.types == nil {
+		a.maybeExample(c, s, e, req, ev.DurationNs)
+	}
+	s.longData = false
+}
+
+// entryFor returns the digest entry of a resolved statement.
+func (a *Aggregator) entryFor(c *conn, s *stmt) *entry {
+	if s.keySchema != c.schema || s.key == 0 {
+		s.keySchema = c.schema
+		s.key = digest.Hash(c.schema, []byte(s.digest))
+		if s.key == otherKey || s.key == unknownKey {
+			s.key += 2
+		}
+	}
+	e := a.digests[s.key]
+	if e == nil {
+		if len(a.digests) >= MaxDigests {
+			return a.special(otherKey)
+		}
+		e = &entry{schema: c.schema, digest: s.digest}
+		a.digests[s.key] = e
+	}
+	return e
+}
+
+func (a *Aggregator) special(key uint64) *entry {
+	e := a.digests[key]
+	if e == nil {
+		e = &entry{schema: "NULL"}
+		a.digests[key] = e
+	}
+	return e
+}
+
+// maybeExample parses the parameters of an execution, caches their types
+// and keeps the rendered statement if it is the slowest so far.
+func (a *Aggregator) maybeExample(c *conn, s *stmt, e *entry, req []byte, durNs uint64) {
+	if len(req) == 0 {
+		return
+	}
+	x, err := protocol.ParseExecute(req, s.numParams, s.types, c.caps, c.capsKnown)
+	if err != nil {
+		return
+	}
+	if x.NewTypes {
+		s.types = x.Types
+	}
+	if !c.capsKnown {
+		if x.QueryAttributes {
+			c.caps |= protocol.ClientQueryAttributes
+		}
+		c.capsKnown = true
+	}
+	if s.longData || durNs <= e.slow.durNs {
+		return
+	}
+	if sql, ok := digest.Substitute(s.text, x.Literals); ok {
+		e.slow = example{durNs: durNs, sql: sql}
+	}
+}
+
+// flushPending moves executions collected while a statement was unresolved
+// to its digest entry, or to prepared_unknown when force is set and it is
+// still unresolved.
+func (a *Aggregator) flushPending(c *conn, s *stmt, force bool) {
+	if s.pending.calls == 0 {
+		return
+	}
+	var e *entry
+	switch {
+	case s.known && c.schemaKnown:
+		e = a.entryFor(c, s)
+	case force:
+		e = a.special(unknownKey)
+	default:
+		return
+	}
+	e.st.merge(&s.pending)
+	if s.known && c.schemaKnown && s.slowRawNs > e.slow.durNs {
+		a.maybeExample(c, s, e, s.slowRaw, s.slowRawNs)
+	}
+	s.pending = stats{}
+	s.slowRaw = nil
+	s.slowRawNs = 0
+}
+
+// Unresolved describes a connection that needs data from performance_schema.
+type Unresolved struct {
+	PID, FD    uint32
+	NeedSchema bool
+	StmtIDs    []uint32
+}
+
+// Unresolved lists connections with an unknown schema or statements whose
+// text is unknown (prepared before the agent started).
+func (a *Aggregator) Unresolved() []Unresolved {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []Unresolved
+	for k, c := range a.conns {
+		if c.opaque {
+			continue
+		}
+		u := Unresolved{PID: k.pid, FD: k.fd, NeedSchema: !c.schemaKnown}
+		for id, s := range c.stmts {
+			if !s.known && s.pending.calls > 0 {
+				u.StmtIDs = append(u.StmtIDs, id)
+			}
+		}
+		hasPending := len(u.StmtIDs) > 0
+		if !hasPending && u.NeedSchema {
+			for _, s := range c.stmts {
+				if s.pending.calls > 0 {
+					hasPending = true
+					break
+				}
+			}
+		}
+		if hasPending {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// Resolution is what the resolver found for one connection.
+type Resolution struct {
+	PID, FD uint32
+	// Found is false when the connection is unknown to performance_schema.
+	Found     bool
+	Schema    string // "" if unknown
+	StmtTexts map[uint32]string
+}
+
+// ApplyResolutions applies resolver results and gives up on statements that
+// stayed unknown for too long.
+func (a *Aggregator) ApplyResolutions(rs []Resolution) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, r := range rs {
+		c := a.conns[connKey{r.PID, r.FD}]
+		if c == nil {
+			continue
+		}
+		if r.Found && !c.schemaKnown {
+			c.schema, c.schemaKnown = schemaOrNull(r.Schema), true
+		}
+		for id, s := range c.stmts {
+			if !s.known {
+				if text, ok := r.StmtTexts[id]; ok {
+					t := []byte(text)
+					if len(t) > maxStmtText {
+						t = t[:maxStmtText]
+					}
+					s.known = true
+					s.text = t
+					a.buf = digest.Normalize(a.buf[:0], t)
+					s.digest = string(a.buf)
+					s.numParams = digest.CountPlaceholders(t)
+				} else if s.pending.calls > 0 {
+					s.attempts++
+				}
+			}
+			if s.known && c.schemaKnown {
+				a.flushPending(c, s, false)
+			} else if s.attempts >= resolveAttempts {
+				a.flushPending(c, s, true)
+			}
+		}
+	}
+}
+
+// Row is one prepared digest prepared for the payload.
+type Row struct {
+	Key         uint64
+	QueryID     string
+	Schema      string
+	Digest      string
+	Calls       uint64
+	Errors      uint64
+	SumUs       uint64
+	AvgUs       uint64
+	MaxUs       uint64
+	First, Last time.Time
+	Example     string
+	Histogram   map[string]uint64
+	SendText    bool
+}
+
+func queryID(key uint64) string {
+	switch key {
+	case otherKey:
+		return QueryIDPrefix + "other"
+	case unknownKey:
+		return QueryIDPrefix + "unknown"
+	}
+	var b [8]byte
+	for i := 0; i < 8; i++ {
+		b[i] = byte(key >> (56 - 8*i))
+	}
+	return QueryIDPrefix + hex.EncodeToString(b[:])
+}
+
+// Rows returns all digest rows. With hourly set, digest texts that were not
+// sent yet are included and marked pending until ConfirmSent, and the
+// slowest examples are reset so that each hour has its own.
+func (a *Aggregator) Rows(hourly bool) []Row {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]Row, 0, len(a.digests))
+	for key, e := range a.digests {
+		if e.st.calls == 0 {
+			continue
+		}
+		r := Row{
+			Key: key, QueryID: queryID(key), Schema: e.schema,
+			Calls: e.st.calls, Errors: e.st.errors,
+			SumUs: e.st.sumNs / 1000, MaxUs: e.st.maxNs / 1000,
+			First: e.st.first, Last: e.st.last,
+		}
+		r.AvgUs = r.SumUs / r.Calls
+		if hourly {
+			r.Histogram = e.st.hist.export()
+			r.Example = e.slow.sql
+			e.slow = example{}
+			if !e.textSent && e.digest != "" {
+				r.Digest = e.digest
+				r.SendText = true
+				e.textPending = true
+			}
+		}
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].SumUs > out[j].SumUs })
+	return out
+}
+
+// ConfirmSent marks digest texts included by the last hourly Rows call as
+// delivered.
+func (a *Aggregator) ConfirmSent() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, e := range a.digests {
+		if e.textPending {
+			e.textPending = false
+			e.textSent = true
+		}
+	}
+}
+
+// HistogramSnapshot is the cumulative histogram of all statements.
+type HistogramSnapshot struct {
+	Buckets           map[string]uint64
+	Count             uint64
+	SumUs             uint64
+	LostEvents        uint64
+	OpaqueConnections uint64
+	Since             time.Time
+}
+
+// Histogram returns a snapshot of the global histogram.
+func (a *Aggregator) Histogram() HistogramSnapshot {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return HistogramSnapshot{
+		Buckets:           a.hist.export(),
+		Count:             a.histCount,
+		SumUs:             a.histSumNs / 1000,
+		LostEvents:        a.lost,
+		OpaqueConnections: uint64(len(a.opaque)),
+		Since:             a.since,
+	}
+}

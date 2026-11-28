@@ -39,6 +39,7 @@ type Metrics struct {
 			InnoDBEngineStatus                    string
 			CountEnabledEventsStatementsConsumers uint64
 			ProcessList                           []MetricGroupValue
+			QueriesHistogram                      *QueriesHistogram `json:",omitempty"`
 		}
 		Conf struct {
 			Variables MetricGroupValue
@@ -53,6 +54,21 @@ type Metrics struct {
 		Tasks Task
 		Conf  config.Config
 	}
+}
+
+// QueriesHistogram is a cumulative latency histogram of all statement
+// executions in the performance_schema bucket grid ("pfs450"). Buckets maps
+// a bucket index to its cumulative count; empty buckets are omitted.
+type QueriesHistogram struct {
+	Source            string            `json:"source"`
+	Grid              string            `json:"grid"`
+	Buckets           map[string]uint64 `json:"buckets"`
+	Count             uint64            `json:"count"`
+	SumUs             uint64            `json:"sum_us"`
+	LostEvents        uint64            `json:"lost_events"`
+	OpaqueConnections uint64            `json:"opaque_connections"`
+	// Since is the unix time the cumulative counters start from.
+	Since int64 `json:"since"`
 }
 
 type Metric map[string]MetricGroupValue

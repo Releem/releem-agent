@@ -319,6 +319,12 @@ func (programm *Programm) run() error {
 		gatherers["query_optimization"] = append(gatherers["query_optimization"], mysql.NewDBCollectQueriesOptimization(logger, configuration))
 
 		gatherers["sample_queries"] = append(gatherers["sample_queries"], mysql.NewDBCollectSampleQueriesGatherer(logger, configuration))
+
+		// eBPF query collection runs only in the long-lived daemon mode.
+		if Mode.Name == "Configurations" && Mode.Type == "Default" {
+			stopQueryCollection := mysql.StartQueryCollection(logger, configuration)
+			defer stopQueryCollection()
+		}
 	}
 	return metrics.RunWorker(gatherers, repeaters, logger, configuration, Mode)
 
