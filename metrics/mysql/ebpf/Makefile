@@ -1,4 +1,4 @@
-# Regenerates mysql_bpfel.go / mysql_bpfel.o from bpf/mysql.bpf.c inside a
+# Regenerates mysql_{x86,arm64}_bpfel.{go,o} from bpf/mysql.bpf.c inside a
 # container, so neither clang nor libbpf is needed on the build host. The
 # generated files are committed; build.sh does not need this step.
 REPO := $(abspath ../../..)

@@ -59,8 +59,8 @@ table as `EXECUTE <query>`, those digest rows are dropped while eBPF runs, and
   (`read/recvfrom/readv/recvmsg`, `write/sendto/writev/sendmsg`, `accept`,
   `close`) filtered by the mysqld pid. Connections are keyed by (pid, fd) and
   created on first use, so TCP, unix sockets and connections opened before the
-  agent started are covered. TLS and compressed connections are counted as
-  opaque and not parsed. X Protocol and Group Replication sockets are skipped.
+  agent started are covered. Compressed connections are counted as opaque and
+  not parsed. X Protocol and Group Replication sockets are skipped.
 - `metrics/mysql/ebpf/protocol`: MySQL protocol parsing (handshake,
   `COM_STMT_EXECUTE` parameters of all types, query attributes).
 - `metrics/mysql/digest`: one-pass, allocation-free normalizer (about 0.8 us
@@ -71,6 +71,49 @@ table as `EXECUTE <query>`, those digest rows are dropped while eBPF runs, and
   server-side fd and `prepared_statements_instances.STATEMENT_ID` is the
   protocol statement id.
 
+## TLS connections
+
+When mysqld uses a shared OpenSSL library (`libssl.so*` in
+`/proc/<pid>/maps`: distribution packages, MySQL Community/Percona packages, or
+the `lib/private` libraries of a generic tarball), the agent attaches uprobes
+to `SSL_read`, `SSL_write` (and `SSL_read_ex`, `SSL_write_ex`, `SSL_peek`,
+`SSL_set_fd`, `SSL_free` when present) of that library, for the mysqld process
+only. The plaintext goes through the same parser, so TLS connections give the
+same data as plain ones, including connections opened before the agent
+started. No OpenSSL structure offsets are used: OpenSSL 1.0.2, 1.1.x and 3.x
+work the same way.
+
+- A library replaced on disk after mysqld started (`libssl.so.3 (deleted)`
+  after a security update) is attached through `/proc/<pid>/map_files`.
+- The library is opened through `/proc/<pid>/root`, so mysqld in a container
+  works too.
+- `tls_connections` in `QueriesHistogram` is the number of open TLS
+  connections being parsed.
+- Statically linked OpenSSL, wolfSSL and BoringSSL are not supported: TLS
+  connections are then counted in `opaque_connections` and the log says why.
+- `ebpf_tls_disabled=true` turns the uprobes off.
+
+The log shows one of:
+
+```
+Query collection: TLS connections are parsed through /usr/lib/x86_64-linux-gnu/libssl.so.3
+Query collection: TLS connections are not parsed (<reason>)
+```
+
+Cost: uprobes are paid inside mysqld. Each statement over TLS hits them 3-4
+times (`SSL_read` of the header, often once more when it returns
+`WANT_READ`, `SSL_read` of the body, `SSL_write` of the response). Measured
+with MySQL 8.4 and OpenSSL 3.5 on short point selects:
+
+| Host | Added mysqld CPU per statement | mysqld CPU per statement |
+|---|---|---|
+| bare metal, Ryzen 7 8845HS, kernel 7.0 | ~25 us | 136 -> 163 us (+18%) |
+| KVM guest, Haswell, kernel 6.12 | ~60 us | 320 -> 387 us (+20%), QPS -12% |
+
+The cost is per statement, so it matters for many short statements and
+fades for heavy ones. Plain TCP and unix socket connections do not pay it.
+If it is too high, set `ebpf_tls_disabled=true`.
+
 ## Database privileges
 
 `SELECT` on `performance_schema.socket_instances`, `threads`,
@@ -80,7 +123,8 @@ them).
 
 ## Rebuilding the eBPF object
 
-The generated `mysql_bpfel.go`/`mysql_bpfel.o` are committed, so `build.sh`
+The generated `mysql_{x86,arm64}_bpfel.{go,o}` are committed (one object per
+architecture, because uprobes read architecture-specific registers), so `build.sh`
 needs nothing extra. After changing `bpf/mysql.bpf.c`:
 
 ```sh
@@ -95,7 +139,10 @@ make -C metrics/mysql/ebpf generate   # runs clang + bpf2go in Docker
 
 ## Limitations (stage 1)
 
-- TLS and compressed connections are not parsed (counted as opaque).
+- Compressed connections, and TLS with a static or non-OpenSSL library, are
+  not parsed (counted as opaque).
+- If mysqld restarts, the tracer keeps watching the old process; restart the
+  agent.
 - Time is measured to the first response packet; queueing in a thread pool
   before the first read is not included.
 - After an agent restart the cumulative eBPF counters start from zero.

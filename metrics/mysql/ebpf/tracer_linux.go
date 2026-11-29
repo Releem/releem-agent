@@ -27,6 +27,7 @@ const (
 	evHeader     = 32
 	stExcluded   = 3
 	cntDrops     = 1
+	cntTLSNoFD   = 2
 )
 
 // bpfConn mirrors struct conn in bpf/mysql.bpf.c (40 bytes).
@@ -42,7 +43,8 @@ type bpfConn struct {
 	Partial    uint8
 	PartialSeq uint8
 	BadReads   uint8
-	_          [6]uint8
+	TLS        uint8
+	_          [5]uint8
 }
 
 type bpfConnKey struct {
@@ -56,7 +58,10 @@ type Options struct {
 	// ExcludePorts are local TCP ports that are not classic protocol
 	// (X Protocol, Group Replication).
 	ExcludePorts []uint16
-	Logf         func(format string, args ...interface{})
+	// TLS attaches uprobes to mysqld's shared libssl to parse TLS
+	// connections. When that is not possible they stay opaque.
+	TLS  bool
+	Logf func(format string, args ...interface{})
 }
 
 // Check verifies kernel support and privileges without loading anything.
@@ -100,7 +105,11 @@ func Start(ctx context.Context, agg *querycollect.Aggregator, opt Options) (*Tra
 		return nil, fmt.Errorf("raising memlock limit: %w", err)
 	}
 	t := &Tracer{agg: agg, opt: opt, socks: newSockets(opt.PID, opt.ExcludePorts), ignore: map[bpfConnKey]struct{}{}, Err: make(chan error, 1)}
-	if err := loadMysqlObjects(&t.objs, nil); err != nil {
+	spec, err := loadMysql()
+	if err != nil {
+		return nil, fmt.Errorf("loading eBPF spec: %w", err)
+	}
+	if err := spec.LoadAndAssign(&t.objs, nil); err != nil {
 		var ve *cebpf.VerifierError
 		if errors.As(err, &ve) {
 			return nil, fmt.Errorf("loading eBPF programs: %+v", ve)
@@ -110,6 +119,19 @@ func Start(ctx context.Context, agg *querycollect.Aggregator, opt Options) (*Tra
 	if err := t.objs.TargetPids.Put(opt.PID, uint8(1)); err != nil {
 		t.Close()
 		return nil, fmt.Errorf("setting target pid: %w", err)
+	}
+	// Uprobes go first: once the syscall tracepoints run, a TLS connection
+	// must already be recognised by its SSL_read calls.
+	if opt.TLS {
+		if lib, err := t.attachTLS(); err != nil {
+			opt.Logf("Query collection: TLS connections are not parsed (%v)", err)
+		} else if err := t.objs.TlsEnabled.Set(uint8(1)); err != nil {
+			opt.Logf("Query collection: TLS connections are not parsed (enabling TLS probes: %v)", err)
+		} else {
+			opt.Logf("Query collection: TLS connections are parsed through %s", lib.Name)
+		}
+	} else {
+		opt.Logf("Query collection: TLS connections are not parsed (ebpf_tls_disabled is set)")
 	}
 	progs := []struct {
 		name string
@@ -231,19 +253,29 @@ func (t *Tracer) countersLoop(ctx context.Context) {
 	defer t.wg.Done()
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
+	var noFD uint64
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
 		}
-		var perCPU []uint64
-		if err := t.objs.Counters.Lookup(uint32(cntDrops), &perCPU); err == nil {
-			var sum uint64
-			for _, v := range perCPU {
-				sum += v
-			}
-			t.agg.SetLostEvents(sum)
+		t.agg.SetLostEvents(t.counter(cntDrops))
+		if n := t.counter(cntTLSNoFD); n > noFD {
+			t.opt.Logf("Query collection: %d TLS reads could not be matched to a socket", n-noFD)
+			noFD = n
 		}
 	}
+}
+
+func (t *Tracer) counter(idx uint32) uint64 {
+	var perCPU []uint64
+	if err := t.objs.Counters.Lookup(idx, &perCPU); err != nil {
+		return 0
+	}
+	var sum uint64
+	for _, v := range perCPU {
+		sum += v
+	}
+	return sum
 }

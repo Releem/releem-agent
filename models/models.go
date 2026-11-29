@@ -67,6 +67,8 @@ type QueriesHistogram struct {
 	SumUs             uint64            `json:"sum_us"`
 	LostEvents        uint64            `json:"lost_events"`
 	OpaqueConnections uint64            `json:"opaque_connections"`
+	// TLSConnections are open TLS connections parsed through libssl uprobes.
+	TLSConnections uint64 `json:"tls_connections,omitempty"`
 	// Since is the unix time the cumulative counters start from.
 	Since int64 `json:"since"`
 }

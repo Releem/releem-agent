@@ -77,6 +77,9 @@ type Config struct {
 	// prepared statements on supported local MySQL/MariaDB hosts. When it is
 	// off or unsupported the agent uses performance_schema only.
 	EbpfQueryCollection bool `hcl:"ebpf_query_collection"`
+	// EbpfTlsDisabled stops eBPF collection from attaching uprobes to
+	// mysqld's libssl; TLS connections are then counted but not parsed.
+	EbpfTlsDisabled bool `hcl:"ebpf_tls_disabled"`
 }
 
 func LoadConfig(filename string, logger logging.Logger) (*Config, error) {

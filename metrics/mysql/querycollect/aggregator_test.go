@@ -184,6 +184,28 @@ func TestCloseAndOpaque(t *testing.T) {
 	}
 }
 
+func TestTLSConnectionIsParsed(t *testing.T) {
+	a := newAggregator(fixedClock())
+	// After the TLS upgrade the full handshake response repeats CLIENT_SSL.
+	hs := handshake("shop")
+	binary.LittleEndian.PutUint32(hs, binary.LittleEndian.Uint32(hs)|protocol.ClientSSL)
+	a.run(Event{Type: EvConnNew, FD: 7}, Event{Type: EvTLS, FD: 7}, Event{Type: EvHandshake, FD: 7, Payload: hs})
+	a.run(prepareEvents(7, 1, "SELECT * FROM orders WHERE id = ?")...)
+	a.run(execEvents(7, 1, 5, time.Millisecond, 0)...)
+	h := a.Histogram()
+	if h.TLSConnections != 1 || h.OpaqueConnections != 0 {
+		t.Fatalf("tls=%d opaque=%d, want 1 and 0", h.TLSConnections, h.OpaqueConnections)
+	}
+	rows := a.Rows(false)
+	if len(rows) != 1 || rows[0].Schema != "shop" || rows[0].Calls != 1 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	a.run(Event{Type: EvConnClose, FD: 7})
+	if a.Histogram().TLSConnections != 0 {
+		t.Fatal("closed TLS connection still counted")
+	}
+}
+
 func TestDigestLimit(t *testing.T) {
 	a := newAggregator(fixedClock())
 	a.run(Event{Type: EvHandshake, FD: 1, Payload: handshake("s")})

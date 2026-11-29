@@ -25,6 +25,7 @@ func main() {
 	interval := flag.Duration("interval", 10*time.Second, "print interval")
 	port := flag.Int("port", 3306, "mysqld port used to pick the process")
 	dsn := flag.String("dsn", "", "DSN for resolving pre-existing statements (optional)")
+	tls := flag.Bool("tls", true, "parse TLS connections through libssl uprobes")
 	flag.Parse()
 
 	pid, err := ebpf.FindMysqldPID(*port, "")
@@ -34,7 +35,7 @@ func main() {
 	agg := querycollect.NewAggregator()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	tr, err := ebpf.Start(ctx, agg, ebpf.Options{PID: pid, ExcludePorts: []uint16{33060, 33061}, Logf: log.Printf})
+	tr, err := ebpf.Start(ctx, agg, ebpf.Options{PID: pid, ExcludePorts: []uint16{33060, 33061}, TLS: *tls, Logf: log.Printf})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -58,8 +59,8 @@ func main() {
 		case <-t.C:
 		}
 		h := agg.Histogram()
-		fmt.Printf("\n%s histogram: count=%d sum_us=%d lost=%d opaque=%d buckets=%d\n",
-			time.Now().Format(time.TimeOnly), h.Count, h.SumUs, h.LostEvents, h.OpaqueConnections, len(h.Buckets))
+		fmt.Printf("\n%s histogram: count=%d sum_us=%d lost=%d opaque=%d tls=%d buckets=%d\n",
+			time.Now().Format(time.TimeOnly), h.Count, h.SumUs, h.LostEvents, h.OpaqueConnections, h.TLSConnections, len(h.Buckets))
 		fmt.Printf("unresolved connections: %d\n", len(agg.Unresolved()))
 		for _, r := range agg.Rows(true) {
 			fmt.Printf("  %s %-8s calls=%-8d avg_us=%-6d max_us=%-7d err=%d\n    digest: %s\n    example: %s\n",

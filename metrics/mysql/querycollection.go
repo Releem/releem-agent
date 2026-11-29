@@ -45,7 +45,7 @@ func StartQueryCollection(logger logging.Logger, cfg *config.Config) func() {
 	}
 	agg := querycollect.NewAggregator()
 	ctx, cancel := context.WithCancel(context.Background())
-	tr, err := ebpf.Start(ctx, agg, ebpf.Options{PID: pid, ExcludePorts: excludedPorts(models.DB), Logf: logger.Infof})
+	tr, err := ebpf.Start(ctx, agg, ebpf.Options{PID: pid, ExcludePorts: excludedPorts(models.DB), TLS: !cfg.EbpfTlsDisabled, Logf: logger.Infof})
 	if err != nil {
 		cancel()
 		logger.Warningf("Query collection: starting eBPF failed (%v); using performance_schema", err)

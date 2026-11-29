@@ -20,7 +20,8 @@ const (
 	EvConnClose = 3
 	EvHandshake = 4 // handshake response payload
 	EvConnNew   = 5 // connection accepted
-	EvOpaque    = 6 // TLS or compressed connection, not parsed
+	EvOpaque    = 6 // compressed (or TLS without uprobes) connection, not parsed
+	EvTLS       = 7 // TLS connection parsed through the libssl uprobes
 )
 
 // Event is one record from the tracer.
@@ -162,6 +163,7 @@ type Aggregator struct {
 	histSumNs  uint64
 	opaque     map[connKey]struct{}
 	opaqueSeen uint64
+	tls        map[connKey]struct{}
 	lost       uint64
 	buf        []byte
 }
@@ -179,6 +181,7 @@ func newAggregator(now func() time.Time) *Aggregator {
 		digests: map[uint64]*entry{},
 		hist:    sparseHist{},
 		opaque:  map[connKey]struct{}{},
+		tls:     map[connKey]struct{}{},
 		buf:     make([]byte, 0, 4096),
 	}
 }
@@ -208,6 +211,7 @@ func (a *Aggregator) Handle(ev Event) {
 	switch ev.Type {
 	case EvConnNew:
 		delete(a.opaque, k)
+		delete(a.tls, k)
 		a.conns[k] = &conn{stmts: map[uint32]*stmt{}}
 	case EvConnClose:
 		a.dropConn(k)
@@ -218,6 +222,9 @@ func (a *Aggregator) Handle(ev Event) {
 			a.opaque[k] = struct{}{}
 			a.opaqueSeen++
 		}
+	case EvTLS:
+		a.conn(k)
+		a.tls[k] = struct{}{}
 	case EvHandshake:
 		a.handshake(k, ev.Payload)
 	case EvRequest:
@@ -238,6 +245,7 @@ func (a *Aggregator) dropConn(k connKey) {
 	}
 	delete(a.conns, k)
 	delete(a.opaque, k)
+	delete(a.tls, k)
 }
 
 func (a *Aggregator) handshake(k connKey, p []byte) {
@@ -634,6 +642,7 @@ type HistogramSnapshot struct {
 	SumUs             uint64
 	LostEvents        uint64
 	OpaqueConnections uint64
+	TLSConnections    uint64
 	Since             time.Time
 }
 
@@ -647,6 +656,7 @@ func (a *Aggregator) Histogram() HistogramSnapshot {
 		SumUs:             a.histSumNs / 1000,
 		LostEvents:        a.lost,
 		OpaqueConnections: uint64(len(a.opaque)),
+		TLSConnections:    uint64(len(a.tls)),
 		Since:             a.since,
 	}
 }

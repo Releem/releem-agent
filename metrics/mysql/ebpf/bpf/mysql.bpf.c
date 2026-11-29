@@ -7,7 +7,13 @@
 // agent needs (handshake, PREPARE, EXECUTE, CLOSE, INIT_DB, the start of
 // COM_QUERY). Connections are keyed by (tgid, fd) and created on first use,
 // so TCP, unix sockets and connections opened before the agent started are
-// all covered. TLS and compressed connections are marked opaque.
+// all covered. Compressed connections are marked opaque.
+//
+// TLS: when mysqld uses a shared libssl, user space attaches uprobes to
+// SSL_read/SSL_write and sets tls_enabled. The plaintext they see goes
+// through the same parser; syscalls made inside OpenSSL (ciphertext) are only
+// used to learn the fd of an SSL object. Without uprobes TLS connections are
+// marked opaque.
 //
 // The approach follows coroot-node-agent (Apache-2.0): syscall tracepoints,
 // split header/body reads of mysqld, first-response-write timing.
@@ -63,6 +69,7 @@ struct user_msghdr_min {
 #define EV_HANDSHAKE 4
 #define EV_NEW 5
 #define EV_OPAQUE 6
+#define EV_TLS 7
 
 #define ST_NEW 0
 #define ST_CLASSIC 1
@@ -97,6 +104,7 @@ struct user_msghdr_min {
 
 #define CNT_COMPLETIONS 0
 #define CNT_DROPS 1
+#define CNT_TLS_NOFD 2
 #define CNT_MAX 4
 
 struct conn_key {
@@ -116,6 +124,55 @@ struct conn {
 	__u8 partial;
 	__u8 partial_seq;
 	__u8 bad_reads;
+	__u8 tls;
+	__u8 _pad;
+};
+
+// Uprobe context: the user registers of the traced thread. Only the
+// argument and return registers are read, so a prefix of the kernel layout
+// is enough.
+#if defined(__TARGET_ARCH_x86)
+struct pt_regs {
+	unsigned long r15, r14, r13, r12, bp, bx, r11, r10, r9, r8;
+	unsigned long ax, cx, dx, si, di, orig_ax, ip, cs, flags, sp, ss;
+};
+#define ARG1(x) ((x)->di)
+#define ARG2(x) ((x)->si)
+#define ARG3(x) ((x)->dx)
+#define ARG4(x) ((x)->cx)
+#define RET(x) ((x)->ax)
+#elif defined(__TARGET_ARCH_arm64)
+struct pt_regs {
+	unsigned long regs[31];
+	unsigned long sp, pc, pstate;
+};
+#define ARG1(x) ((x)->regs[0])
+#define ARG2(x) ((x)->regs[1])
+#define ARG3(x) ((x)->regs[2])
+#define ARG4(x) ((x)->regs[3])
+#define RET(x) ((x)->regs[0])
+#else
+#error "unsupported target architecture"
+#endif
+
+#define CK_READ 1
+#define CK_READ_EX 2
+#define CK_PEEK 3
+
+struct ssl_key {
+	__u32 pid;
+	__u32 _pad;
+	__u64 ssl;
+};
+
+// An SSL_read/SSL_read_ex/SSL_peek call in progress on a thread.
+struct ssl_call {
+	__u64 ssl;
+	__u64 buf;
+	__u64 readbytes;
+	__u32 fd;
+	__u8 kind;
+	__u8 has_fd;
 	__u8 _pad[2];
 };
 
@@ -183,6 +240,25 @@ struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 1 << 24);
 } events SEC(".maps");
+
+// SSL object -> socket fd, learned from SSL_set_fd or from a syscall made
+// inside SSL_read.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct ssl_key);
+	__type(value, __u32);
+} ssl_fds SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64);
+	__type(value, struct ssl_call);
+} ssl_calls SEC(".maps");
+
+// Set by user space after the libssl uprobes are attached.
+volatile __u8 tls_enabled = 0;
 
 // Force the event type into BTF for bpf2go.
 const struct event *unused_event __attribute__((unused));
@@ -275,6 +351,19 @@ static __always_inline void mark_opaque(struct conn *c, struct conn_key *k)
 	}
 }
 
+// set_tls switches a connection to the uprobe path: from now on its
+// syscalls carry ciphertext and are ignored.
+static __always_inline void set_tls(struct conn *c, struct conn_key *k)
+{
+	if (c->tls)
+		return;
+	c->tls = 1;
+	c->partial = 0;
+	c->remaining = 0;
+	c->pending = 0;
+	emit(k, EV_TLS, 0, 0, 0, 0, 0, 0, 0);
+}
+
 static __always_inline void bad_read(struct conn *c, struct conn_key *k)
 {
 	if (c->state == ST_NEW && ++c->bad_reads >= MAX_BAD_READS)
@@ -288,8 +377,9 @@ static __always_inline void handle_request(struct conn *c, struct conn_key *k, c
 {
 	if (avail == 0)
 		return;
-	if (seq == 1 && c->state == ST_NEW) {
-		// Handshake response (the server greeting had sequence 0).
+	if (c->state == ST_NEW && (seq == 1 || (seq == 2 && c->tls))) {
+		// Handshake response (the server greeting had sequence 0). After a
+		// TLS upgrade (SSLRequest was sequence 1) it arrives with sequence 2.
 		__u32 caps = 0;
 		if (avail < 4 || bpf_probe_read_user(&caps, sizeof(caps), body) != 0)
 			return;
@@ -297,8 +387,16 @@ static __always_inline void handle_request(struct conn *c, struct conn_key *k, c
 			bad_read(c, k);
 			return;
 		}
-		if ((caps & CLIENT_SSL) || (caps & (CLIENT_COMPRESS | CLIENT_ZSTD))) {
+		if (caps & (CLIENT_COMPRESS | CLIENT_ZSTD)) {
 			mark_opaque(c, k);
+			return;
+		}
+		if ((caps & CLIENT_SSL) && !c->tls) {
+			// SSLRequest (32 bytes): the rest of the session is TLS.
+			if (tls_enabled && seq == 1 && total == 32)
+				set_tls(c, k);
+			else
+				mark_opaque(c, k);
 			return;
 		}
 		c->state = ST_CLASSIC;
@@ -371,11 +469,11 @@ static __always_inline struct conn *get_conn(struct conn_key *k)
 	return c;
 }
 
-static __always_inline void handle_read(__u32 tgid, __u32 fd, const __u8 *buf, __u32 n)
+static __always_inline void handle_read(__u32 tgid, __u32 fd, const __u8 *buf, __u32 n, __u8 from_tls)
 {
 	struct conn_key k = {.pid = tgid, .fd = fd};
 	struct conn *c = get_conn(&k);
-	if (!c || c->state == ST_OPAQUE || c->state == ST_EXCLUDED)
+	if (!c || c->state == ST_OPAQUE || c->state == ST_EXCLUDED || c->tls != from_tls)
 		return;
 	__u64 now = bpf_ktime_get_ns();
 
@@ -423,11 +521,11 @@ static __always_inline void handle_read(__u32 tgid, __u32 fd, const __u8 *buf, _
 	handle_request(c, &k, buf + 4, avail, len, seq, now);
 }
 
-static __always_inline void handle_write(__u32 tgid, __u32 fd, const __u8 *buf, __u64 n)
+static __always_inline void handle_write(__u32 tgid, __u32 fd, const __u8 *buf, __u64 n, __u8 from_tls)
 {
 	struct conn_key k = {.pid = tgid, .fd = fd};
 	struct conn *c = bpf_map_lookup_elem(&conns, &k);
-	if (!c || !c->pending || n < 5)
+	if (!c || !c->pending || c->tls != from_tls || n < 5)
 		return;
 	__u8 resp[13] = {};
 	__u32 want = n < sizeof(resp) ? n : sizeof(resp);
@@ -457,12 +555,44 @@ static __always_inline const __u8 *first_iov(__u64 iov_ptr, __u64 *len)
 	return (const __u8 *)iov.base;
 }
 
+// mark_tls flags the connection on (tgid, fd) as TLS.
+static __always_inline void mark_tls(__u32 tgid, __u32 fd)
+{
+	struct conn_key k = {.pid = tgid, .fd = fd};
+	struct conn *c = get_conn(&k);
+	if (c && c->state != ST_EXCLUDED)
+		set_tls(c, &k);
+}
+
+// in_ssl handles a syscall made inside SSL_read/SSL_peek: it records the fd
+// of the SSL object and tells the caller to skip the (encrypted) data.
+static __always_inline int in_ssl(__u64 id, __u32 fd)
+{
+	if (!tls_enabled)
+		return 0;
+	struct ssl_call *sc = bpf_map_lookup_elem(&ssl_calls, &id);
+	if (!sc)
+		return 0;
+	sc->fd = fd;
+	sc->has_fd = 1;
+	struct ssl_key sk = {.pid = id >> 32, .ssl = sc->ssl};
+	bpf_map_update_elem(&ssl_fds, &sk, &fd, BPF_ANY);
+	mark_tls(id >> 32, fd);
+	return 1;
+}
+
 static __always_inline int save_read(struct trace_event_raw_sys_enter *ctx, __u32 kind)
 {
 	__u64 id = bpf_get_current_pid_tgid();
 	if (!is_target(id >> 32))
 		return 0;
-	struct read_args a = {.buf = ctx->args[1], .fd = (__u32)ctx->args[0], .kind = kind};
+	// Read the context once: the verifier rejects ctx pointer arithmetic
+	// the compiler may emit for repeated accesses.
+	__u32 fd = (__u32)ctx->args[0];
+	__u64 bufp = ctx->args[1];
+	if (in_ssl(id, fd))
+		return 0;
+	struct read_args a = {.buf = bufp, .fd = fd, .kind = kind};
 	bpf_map_update_elem(&active_reads, &id, &a, BPF_ANY);
 	return 0;
 }
@@ -494,7 +624,7 @@ static __always_inline int finish_read(struct trace_event_raw_sys_exit *ctx)
 		if ((__u64)ret > len)
 			ret = len;
 	}
-	handle_read(id >> 32, args.fd, buf, (__u32)ret);
+	handle_read(id >> 32, args.fd, buf, (__u32)ret, 0);
 	return 0;
 }
 
@@ -503,13 +633,17 @@ static __always_inline int do_write(struct trace_event_raw_sys_enter *ctx, __u32
 	__u64 id = bpf_get_current_pid_tgid();
 	if (!is_target(id >> 32))
 		return 0;
-	const __u8 *buf = (const __u8 *)ctx->args[1];
+	__u32 fd = (__u32)ctx->args[0];
+	__u64 arg1 = ctx->args[1];
 	__u64 n = ctx->args[2];
+	if (in_ssl(id, fd))
+		return 0;
+	const __u8 *buf = (const __u8 *)arg1;
 	if (kind != RK_BUF) {
-		__u64 iov_ptr = ctx->args[1];
+		__u64 iov_ptr = arg1;
 		if (kind == RK_MSGHDR) {
 			struct user_msghdr_min m = {};
-			if (bpf_probe_read_user(&m, sizeof(m), (void *)ctx->args[1]) != 0)
+			if (bpf_probe_read_user(&m, sizeof(m), (void *)arg1) != 0)
 				return 0;
 			iov_ptr = m.msg_iov;
 		}
@@ -517,7 +651,7 @@ static __always_inline int do_write(struct trace_event_raw_sys_enter *ctx, __u32
 		if (!buf)
 			return 0;
 	}
-	handle_write(id >> 32, (__u32)ctx->args[0], buf, n);
+	handle_write(id >> 32, fd, buf, n, 0);
 	return 0;
 }
 
@@ -586,5 +720,136 @@ int enter_close(struct trace_event_raw_sys_enter *ctx)
 		bpf_map_delete_elem(&conns, &k);
 		emit(&k, EV_CLOSE, 0, 0, 0, 0, 0, 0, 0);
 	}
+	return 0;
+}
+
+// ---- OpenSSL uprobes (libssl of the traced mysqld only) ----
+
+static __always_inline int ssl_read_enter(struct pt_regs *ctx, __u8 kind)
+{
+	if (!tls_enabled)
+		return 0;
+	__u64 id = bpf_get_current_pid_tgid();
+	if (!is_target(id >> 32))
+		return 0;
+	struct ssl_call sc = {.ssl = ARG1(ctx), .buf = ARG2(ctx), .kind = kind};
+	if (kind == CK_READ_EX)
+		sc.readbytes = ARG4(ctx);
+	struct ssl_key sk = {.pid = id >> 32, .ssl = sc.ssl};
+	__u32 *fd = bpf_map_lookup_elem(&ssl_fds, &sk);
+	if (fd) {
+		sc.fd = *fd;
+		sc.has_fd = 1;
+	}
+	bpf_map_update_elem(&ssl_calls, &id, &sc, BPF_ANY);
+	return 0;
+}
+
+static __always_inline int ssl_read_exit(struct pt_regs *ctx)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct ssl_call *p = bpf_map_lookup_elem(&ssl_calls, &id);
+	if (!p)
+		return 0;
+	struct ssl_call sc = *p;
+	bpf_map_delete_elem(&ssl_calls, &id);
+	if (sc.kind == CK_PEEK)
+		return 0;
+	int ret = (int)RET(ctx);
+	__u64 n = 0;
+	if (sc.kind == CK_READ_EX) {
+		if (ret != 1 || !sc.readbytes)
+			return 0;
+		if (bpf_probe_read_user(&n, sizeof(n), (void *)sc.readbytes) != 0)
+			return 0;
+	} else {
+		if (ret <= 0)
+			return 0;
+		n = (__u64)ret;
+	}
+	if (n == 0)
+		return 0;
+	if (!sc.has_fd) {
+		struct ssl_key sk = {.pid = id >> 32, .ssl = sc.ssl};
+		__u32 *fd = bpf_map_lookup_elem(&ssl_fds, &sk);
+		if (!fd) {
+			count(CNT_TLS_NOFD);
+			return 0;
+		}
+		sc.fd = *fd;
+	}
+	if (n > 0xffffffff)
+		n = 0xffffffff;
+	mark_tls(id >> 32, sc.fd);
+	handle_read(id >> 32, sc.fd, (const __u8 *)sc.buf, (__u32)n, 1);
+	return 0;
+}
+
+static __always_inline int ssl_write_enter(struct pt_regs *ctx, __u8 ex)
+{
+	if (!tls_enabled)
+		return 0;
+	__u64 id = bpf_get_current_pid_tgid();
+	if (!is_target(id >> 32))
+		return 0;
+	struct ssl_key sk = {.pid = id >> 32, .ssl = ARG1(ctx)};
+	__u32 *fd = bpf_map_lookup_elem(&ssl_fds, &sk);
+	if (!fd)
+		return 0;
+	__u64 n = ARG3(ctx);
+	if (!ex) {
+		int num = (int)n;
+		if (num <= 0)
+			return 0;
+		n = (__u64)num;
+	}
+	handle_write(id >> 32, *fd, (const __u8 *)ARG2(ctx), n, 1);
+	return 0;
+}
+
+SEC("uprobe/SSL_read")
+int uprobe_ssl_read(struct pt_regs *ctx) { return ssl_read_enter(ctx, CK_READ); }
+
+SEC("uprobe/SSL_read_ex")
+int uprobe_ssl_read_ex(struct pt_regs *ctx) { return ssl_read_enter(ctx, CK_READ_EX); }
+
+SEC("uprobe/SSL_peek")
+int uprobe_ssl_peek(struct pt_regs *ctx) { return ssl_read_enter(ctx, CK_PEEK); }
+
+SEC("uretprobe/SSL_read")
+int uretprobe_ssl_read(struct pt_regs *ctx) { return ssl_read_exit(ctx); }
+
+SEC("uprobe/SSL_write")
+int uprobe_ssl_write(struct pt_regs *ctx) { return ssl_write_enter(ctx, 0); }
+
+SEC("uprobe/SSL_write_ex")
+int uprobe_ssl_write_ex(struct pt_regs *ctx) { return ssl_write_enter(ctx, 1); }
+
+SEC("uprobe/SSL_set_fd")
+int uprobe_ssl_set_fd(struct pt_regs *ctx)
+{
+	if (!tls_enabled)
+		return 0;
+	__u64 id = bpf_get_current_pid_tgid();
+	if (!is_target(id >> 32))
+		return 0;
+	int fd = (int)ARG2(ctx);
+	if (fd < 0)
+		return 0;
+	struct ssl_key sk = {.pid = id >> 32, .ssl = ARG1(ctx)};
+	__u32 v = (__u32)fd;
+	bpf_map_update_elem(&ssl_fds, &sk, &v, BPF_ANY);
+	mark_tls(id >> 32, v);
+	return 0;
+}
+
+SEC("uprobe/SSL_free")
+int uprobe_ssl_free(struct pt_regs *ctx)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	if (!is_target(id >> 32))
+		return 0;
+	struct ssl_key sk = {.pid = id >> 32, .ssl = ARG1(ctx)};
+	bpf_map_delete_elem(&ssl_fds, &sk);
 	return 0;
 }

@@ -20,6 +20,7 @@ var errUnsupported = errors.New("eBPF query collection requires linux on amd64 o
 type Options struct {
 	PID          uint32
 	ExcludePorts []uint16
+	TLS          bool
 	Logf         func(format string, args ...interface{})
 }
 

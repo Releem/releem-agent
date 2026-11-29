@@ -2,4 +2,4 @@
 // events to querycollect. See bpf/mysql.bpf.c and the Makefile.
 package ebpf
 
-//go:generate sh -c "go tool bpf2go -tags linux -target bpfel -type event mysql bpf/mysql.bpf.c -- -O2 -g -Wall -Werror -I/usr/include/$(uname -m)-linux-gnu"
+//go:generate sh -c "go tool bpf2go -tags linux -target amd64,arm64 -type event mysql bpf/mysql.bpf.c -- -O2 -g -Wall -Werror -I/usr/include/$(uname -m)-linux-gnu"
