@@ -44,6 +44,13 @@ performance_schema counters, so the platform computes deltas for any interval
 (1, 10, 60 minutes). The digest text (`query`) is sent once per digest; later
 rows carry an empty `query`.
 
+Because eBPF counters restart with the agent while MySQL keeps running, every
+prepared row (per-minute and hourly) carries `FIRST_SEEN`, the unix time its
+counters started, and `DB.Metrics.Status.timestamp` is the collection time
+(`UNIX_TIMESTAMP()` on the server). The platform uses the pair to compute the
+rate over the real interval after an agent restart instead of treating the
+lower counter as a decrease.
+
 Histogram buckets use the performance_schema grid (`grid: "pfs450"`): bucket 0
 is [0, 10 us), bucket i starts at 10 us x 10^((i-1)/50). Counts are
 cumulative and sparse (`{"bucket": count}`), so histograms from eBPF and from

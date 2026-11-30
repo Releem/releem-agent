@@ -62,8 +62,18 @@ func (DBMetricsBase *DBMetricsBaseGatherer) GetMetrics(metrics *models.Metrics) 
 			}
 			output[row.Name] = row.Value
 		}
-		metrics.DB.Metrics.Status = output
 		rows.Close()
+		// Collection time on the server clock, next to Uptime. The platform
+		// uses it with FIRST_SEEN of query rows to place counter resets that
+		// happen without a MySQL restart (eBPF counters restart with the
+		// agent, digest rows can be evicted or truncated).
+		var timestamp string
+		if err := models.DB.QueryRow("SELECT UNIX_TIMESTAMP()").Scan(&timestamp); err != nil {
+			DBMetricsBase.logger.Error(err)
+		} else {
+			output["timestamp"] = timestamp
+		}
+		metrics.DB.Metrics.Status = output
 	}
 	//status innodb engine
 	{

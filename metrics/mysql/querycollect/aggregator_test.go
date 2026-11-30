@@ -248,8 +248,11 @@ func TestHourlyRowsShape(t *testing.T) {
 		t.Fatalf("values: %+v", v)
 	}
 	m := MinuteRows(rows)[0]
-	if len(m) != 5 || m["sum_time_us"].(int) != 1000 {
+	if len(m) != 6 || m["sum_time_us"].(int) != 1000 {
 		t.Fatalf("minute row: %+v", m)
+	}
+	if first := m["FIRST_SEEN"].(float64); first != unixSeconds(rows[0].First) || first == 0 {
+		t.Fatalf("minute row FIRST_SEEN = %v, want %v", first, unixSeconds(rows[0].First))
 	}
 }
 

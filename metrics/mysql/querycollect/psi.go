@@ -96,12 +96,16 @@ func unixSeconds(t time.Time) float64 {
 }
 
 // MinuteRows renders rows in the shape of the per-minute DB.Queries rows.
+// FIRST_SEEN marks when the counters of the row started (eBPF counters start
+// with the agent), so the platform can tell a counter reset from a decrease
+// without a MySQL restart.
 func MinuteRows(rows []Row) []models.MetricGroupValue {
 	out := make([]models.MetricGroupValue, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, models.MetricGroupValue{
 			"schema_name": r.Schema, "query_id": r.QueryID,
 			"calls": int(r.Calls), "avg_time_us": int(r.AvgUs), "sum_time_us": int(r.SumUs),
+			"FIRST_SEEN": unixSeconds(r.First),
 		})
 	}
 	return out
