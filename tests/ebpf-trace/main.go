@@ -25,7 +25,7 @@ func main() {
 	interval := flag.Duration("interval", 10*time.Second, "print interval")
 	port := flag.Int("port", 3306, "mysqld port used to pick the process")
 	dsn := flag.String("dsn", "", "DSN for resolving pre-existing statements (optional)")
-	tls := flag.Bool("tls", true, "parse TLS connections through libssl uprobes")
+	tls := flag.Bool("tls", false, "parse TLS connections through libssl uprobes")
 	flag.Parse()
 
 	pid, err := ebpf.FindMysqldPID(*port, "")

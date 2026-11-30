@@ -59,7 +59,7 @@ type Options struct {
 	// (X Protocol, Group Replication).
 	ExcludePorts []uint16
 	// TLS attaches uprobes to mysqld's shared libssl to parse TLS
-	// connections. When that is not possible they stay opaque.
+	// connections. When it is off or not possible they stay opaque.
 	TLS  bool
 	Logf func(format string, args ...interface{})
 }
@@ -131,7 +131,7 @@ func Start(ctx context.Context, agg *querycollect.Aggregator, opt Options) (*Tra
 			opt.Logf("Query collection: TLS connections are parsed through %s", lib.Name)
 		}
 	} else {
-		opt.Logf("Query collection: TLS connections are not parsed (ebpf_tls_disabled is set)")
+		opt.Logf("Query collection: TLS connections are not parsed (ebpf_tls is off)")
 	}
 	progs := []struct {
 		name string

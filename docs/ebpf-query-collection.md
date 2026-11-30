@@ -73,6 +73,19 @@ table as `EXECUTE <query>`, those digest rows are dropped while eBPF runs, and
 
 ## TLS connections
 
+TLS connections are not parsed by default: they are counted in
+`opaque_connections`. To parse them, add a separate flag:
+
+```hcl
+# releem.conf
+ebpf_query_collection=true
+ebpf_tls=true
+```
+
+It is off by default because it adds CPU time inside mysqld to every
+statement over TLS (see [Cost](#cost-of-ebpf_tls)). Turn it on after checking
+the cost on the host's workload.
+
 When mysqld uses a shared OpenSSL library (`libssl.so*` in
 `/proc/<pid>/maps`: distribution packages, MySQL Community/Percona packages, or
 the `lib/private` libraries of a generic tarball), the agent attaches uprobes
@@ -91,28 +104,78 @@ work the same way.
   connections being parsed.
 - Statically linked OpenSSL, wolfSSL and BoringSSL are not supported: TLS
   connections are then counted in `opaque_connections` and the log says why.
-- `ebpf_tls_disabled=true` turns the uprobes off.
 
 The log shows one of:
 
 ```
 Query collection: TLS connections are parsed through /usr/lib/x86_64-linux-gnu/libssl.so.3
+Query collection: TLS connections are not parsed (ebpf_tls is off)
 Query collection: TLS connections are not parsed (<reason>)
 ```
 
-Cost: uprobes are paid inside mysqld. Each statement over TLS hits them 3-4
-times (`SSL_read` of the header, often once more when it returns
-`WANT_READ`, `SSL_read` of the body, `SSL_write` of the response). Measured
-with MySQL 8.4 and OpenSSL 3.5 on short point selects:
+### Cost of `ebpf_tls`
 
-| Host | Added mysqld CPU per statement | mysqld CPU per statement |
+The syscall tracepoints used for plain connections are cheap: the thread is
+already in the kernel when they run. Uprobes are much more expensive, and the
+cost is paid by the mysqld thread that runs the statement, not by the agent.
+
+**Why.** A uprobe replaces the first instruction of the function with a
+breakpoint. Each call then traps into the kernel, runs the BPF program,
+executes the replaced instruction out of line (one more trap to single-step
+it, unless the kernel can emulate it) and returns to user space. A uretprobe
+also swaps the return address, so the return traps once more (cheaper since
+kernel 6.11 on x86-64, which uses the `uretprobe` syscall). The BPF program
+itself is a small part of this: almost all of the time is the kernel
+entries and exits. CPUs affected by Meltdown (Intel before Cascade Lake)
+run with KPTI, which makes every kernel entry more expensive, and in a VM
+the traps cost more again.
+
+**Hits per statement.** One `COM_QUERY` or `COM_STMT_EXECUTE` with a small
+result costs 3-4 uprobe hits:
+
+| Call | Why | Probes |
 |---|---|---|
-| bare metal, Ryzen 7 8845HS, kernel 7.0 | ~25 us | 136 -> 163 us (+18%) |
-| KVM guest, Haswell, kernel 6.12 | ~60 us | 320 -> 387 us (+20%), QPS -12% |
+| `SSL_read` of the 4-byte packet header | mysqld reads the header first | entry + return |
+| `SSL_read` that returns `WANT_READ` | often: mysqld reads before the next request has arrived, then waits in `poll` and reads again | entry + return |
+| `SSL_read` of the packet body | | entry + return |
+| `SSL_write` of the response | one call while the result fits in the network buffer | entry |
 
-The cost is per statement, so it matters for many short statements and
-fades for heavy ones. Plain TCP and unix socket connections do not pay it.
-If it is too high, set `ebpf_tls_disabled=true`.
+More hits come from results larger than `net_buffer_length` (one
+`SSL_write` per flushed buffer) and requests larger than the read buffer.
+Connection setup adds a few hits once per connection (`SSL_set_fd`, reading
+the handshake response, writing the auth result).
+
+**Measured** with MySQL 8.4, OpenSSL 3.5, `tests/ebpf-load` (short binary
+prepared point selects, the worst case: the statement itself is cheap):
+
+| Host | Per hit | Added mysqld CPU per statement | mysqld CPU per statement | Throughput |
+|---|---|---|---|---|
+| bare metal, Ryzen 7 8845HS, kernel 7.0, mysqld in Docker | ~6 us | ~25 us | 136 -> 163 us (+18%) | not measured |
+| KVM guest, 2 vCPU Haswell, kernel 6.12 | ~18 us | ~60 us | 320 -> 387 us (+20%) | -12% (CPU-bound) |
+
+On the KVM host the counts matched `Com_stmt_execute` exactly, and the
+tracer itself used about 1% of a core and 65 MB RSS.
+
+Attaching the write probe inside `SSL_write` (after the first instruction,
+to avoid the single-step) gave no measurable gain for the full probe set,
+so the plain entry probes are used.
+
+**Estimating it for a host.** The added cost is per TLS statement, not per
+byte or per row:
+
+- added CPU = TLS statements per second x 25-60 us. For example 5,000
+  TLS statements/s is 0.12-0.3 of a core, 20,000/s is 0.5-1.2 cores.
+- relative cost = 25-60 us / mysqld CPU per statement. It is about 20% for
+  sub-millisecond point selects and under 2-5% for statements that use a
+  millisecond of CPU or more.
+- each TLS statement's response is delayed by the same 25-60 us.
+- throughput drops only when mysqld is CPU-bound, by about the relative
+  cost.
+
+**What does not pay.** Plain TCP and unix socket connections, and every
+other process on the host: the uprobes are attached for the mysqld pid
+only, so the breakpoints are not installed in other processes that use the
+same libssl.
 
 ## Database privileges
 
@@ -139,8 +202,8 @@ make -C metrics/mysql/ebpf generate   # runs clang + bpf2go in Docker
 
 ## Limitations (stage 1)
 
-- Compressed connections, and TLS with a static or non-OpenSSL library, are
-  not parsed (counted as opaque).
+- Compressed connections, TLS connections without `ebpf_tls=true`, and TLS
+  with a static or non-OpenSSL library are not parsed (counted as opaque).
 - If mysqld restarts, the tracer keeps watching the old process; restart the
   agent.
 - Time is measured to the first response packet; queueing in a thread pool

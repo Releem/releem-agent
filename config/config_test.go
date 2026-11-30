@@ -197,14 +197,14 @@ func TestLoadConfigFromStringEbpfQueryCollection(t *testing.T) {
 	if !cfg.EbpfQueryCollection {
 		t.Fatal("EbpfQueryCollection = false, want true")
 	}
-	if cfg.EbpfTlsDisabled {
-		t.Fatal("EbpfTlsDisabled = true, want false by default")
+	if cfg.EbpfTls {
+		t.Fatal("EbpfTls = true, want false by default")
 	}
-	cfg, err = LoadConfigFromString("ebpf_query_collection=true\nebpf_tls_disabled=true", logger)
+	cfg, err = LoadConfigFromString("ebpf_query_collection=true\nebpf_tls=true", logger)
 	if err != nil {
 		t.Fatalf("LoadConfigFromString() error = %v", err)
 	}
-	if !cfg.EbpfTlsDisabled {
-		t.Fatal("EbpfTlsDisabled = false, want true")
+	if !cfg.EbpfTls {
+		t.Fatal("EbpfTls = false, want true")
 	}
 }
