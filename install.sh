@@ -738,7 +738,18 @@ function create_mysql_user() {
                 echo "Successfully GRANT" > /dev/null
             else
                 printf "\033[31m\n This database version is too old.\033[0m\n"
-            fi      
+            fi
+
+            # Other performance_schema tables read by the agent: latency
+            # histogram, eBPF query collection (connection and prepared
+            # statement resolution), sample queries and statement consumers.
+            # Tables missing on older servers are skipped.
+            for ps_table in events_statements_histogram_global events_statements_summary_global_by_event_name \
+                socket_instances threads prepared_statements_instances \
+                events_statements_history setup_consumers
+            do
+                mysql_root_exec "GRANT SELECT ON performance_schema.${ps_table} TO '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}';" 2>/dev/null || true
+            done
 
             if mysql_root_exec "GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}';" 2>/dev/null
             then
