@@ -69,8 +69,8 @@ func TestPreparedStatementFlow(t *testing.T) {
 	if r.Schema != "shop" || r.Calls != 3 || r.Errors != 1 || r.SumUs != 12000 || r.MaxUs != 9000 || r.AvgUs != 4000 {
 		t.Fatalf("stats: %+v", r)
 	}
-	if r.Digest != "SELECT * FROM `orders` WHERE `id` = ?" || !r.SendText {
-		t.Fatalf("digest: %q %v", r.Digest, r.SendText)
+	if r.Digest != "SELECT * FROM `orders` WHERE `id` = ?" {
+		t.Fatalf("digest: %q", r.Digest)
 	}
 	if r.Example != "SELECT * FROM orders WHERE id = 42" {
 		t.Fatalf("example: %q", r.Example)
@@ -79,14 +79,10 @@ func TestPreparedStatementFlow(t *testing.T) {
 		t.Fatalf("query id: %q", r.QueryID)
 	}
 
-	// Text stays pending until confirmed; then it is not sent again.
-	if rows := a.Rows(true); !rows[0].SendText {
-		t.Fatal("unconfirmed text must be re-sent")
-	}
-	a.ConfirmSent()
+	// Every hourly row carries the digest text; the example is per hour.
 	rows = a.Rows(true)
-	if rows[0].SendText || rows[0].Digest != "" {
-		t.Fatal("confirmed text must not be re-sent")
+	if rows[0].Digest != r.Digest {
+		t.Fatal("digest text must be sent in every hourly row")
 	}
 	if rows[0].Example != "" {
 		t.Fatal("hourly rows reset the slowest example")

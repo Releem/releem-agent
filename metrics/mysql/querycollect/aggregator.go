@@ -142,12 +142,10 @@ type example struct {
 }
 
 type entry struct {
-	schema      string
-	digest      string
-	st          stats
-	textSent    bool
-	textPending bool
-	slow        example
+	schema string
+	digest string
+	st     stats
+	slow   example
 }
 
 // Aggregator is safe for concurrent use.
@@ -571,7 +569,6 @@ type Row struct {
 	First, Last time.Time
 	Example     string
 	Histogram   map[string]uint64
-	SendText    bool
 }
 
 func queryID(key uint64) string {
@@ -588,9 +585,9 @@ func queryID(key uint64) string {
 	return QueryIDPrefix + hex.EncodeToString(b[:])
 }
 
-// Rows returns all digest rows. With hourly set, digest texts that were not
-// sent yet are included and marked pending until ConfirmSent, and the
-// slowest examples are reset so that each hour has its own.
+// Rows returns all digest rows. With hourly set, rows also carry the digest
+// text, the latency histogram and the slowest execution since the previous
+// hourly call; the examples are reset so that each hour has its own.
 func (a *Aggregator) Rows(hourly bool) []Row {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -609,30 +606,13 @@ func (a *Aggregator) Rows(hourly bool) []Row {
 		if hourly {
 			r.Histogram = e.st.hist.export()
 			r.Example = e.slow.sql
+			r.Digest = e.digest
 			e.slow = example{}
-			if !e.textSent && e.digest != "" {
-				r.Digest = e.digest
-				r.SendText = true
-				e.textPending = true
-			}
 		}
 		out = append(out, r)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].SumUs > out[j].SumUs })
 	return out
-}
-
-// ConfirmSent marks digest texts included by the last hourly Rows call as
-// delivered.
-func (a *Aggregator) ConfirmSent() {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for _, e := range a.digests {
-		if e.textPending {
-			e.textPending = false
-			e.textSent = true
-		}
-	}
 }
 
 // HistogramSnapshot is the cumulative histogram of all statements.

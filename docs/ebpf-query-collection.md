@@ -41,8 +41,8 @@ schema and the normalized text) in both modes, plus `prepared_other` (digest
 table full, 5000 entries) and `prepared_unknown` (statements whose text could
 not be resolved). Counters are cumulative since the agent started, like
 performance_schema counters, so the platform computes deltas for any interval
-(1, 10, 60 minutes). The digest text (`query`) is sent once per digest; later
-rows carry an empty `query`.
+(1, 10, 60 minutes). Hourly rows carry the digest text (`query`) every time,
+like performance_schema rows.
 
 Because eBPF counters restart with the agent while MySQL keeps running, every
 prepared row (per-minute and hourly) carries `FIRST_SEEN`, the unix time its

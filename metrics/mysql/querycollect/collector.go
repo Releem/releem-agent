@@ -70,13 +70,6 @@ func PreparedRowsHourly(ctx context.Context, db *sql.DB, logf func(string, ...in
 	return HourlyRows(a.Rows(true), psi)
 }
 
-// ConfirmHourlySent is called after the hourly payload was delivered.
-func ConfirmHourlySent() {
-	if a := Active(); a != nil {
-		a.ConfirmSent()
-	}
-}
-
 // PreparedRowsMinute returns the per-minute prepared-statement rows of the
 // eBPF aggregator (nil in performance_schema mode).
 func PreparedRowsMinute() []models.MetricGroupValue {
