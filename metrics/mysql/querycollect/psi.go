@@ -140,35 +140,6 @@ func HourlyRows(rows []Row, psi map[uint64]*PreparedInstance) []models.MetricGro
 	return out
 }
 
-// FallbackRows renders prepared statements from performance_schema only,
-// for systems where eBPF collection is off. Counters are those of the
-// statements that are still allocated.
-func FallbackRows(psi map[uint64]*PreparedInstance, sent map[uint64]bool) []models.MetricGroupValue {
-	out := make([]models.MetricGroupValue, 0, len(psi))
-	for key, p := range psi {
-		if p.CountExecute == 0 {
-			continue
-		}
-		sumUs := p.SumTimerPs / 1e6
-		v := models.MetricGroupValue{
-			"schema_name": p.Schema, "query_id": queryID(key),
-			"query": "", "query_text": "",
-			"calls": int(p.CountExecute), "avg_time_us": int(sumUs / p.CountExecute), "sum_time_us": int(sumUs),
-			"max_time_us": p.MaxTimerPs / 1e6,
-			"FIRST_SEEN":  float64(0), "LAST_SEEN": float64(time.Now().Unix()),
-			"source": "performance_schema",
-		}
-		if sent == nil || !sent[key] {
-			v["query"] = p.Digest
-		}
-		for i, c := range SumColumns {
-			v[c] = p.Sums[i]
-		}
-		out = append(out, v)
-	}
-	return out
-}
-
 // inList renders an IN list of integers.
 func inList(ids []uint64) string {
 	var sb strings.Builder

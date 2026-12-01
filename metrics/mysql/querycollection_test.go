@@ -1,6 +1,7 @@
 package mysql
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -41,7 +42,7 @@ func TestIsLocalHost(t *testing.T) {
 	}
 }
 
-func TestPreparedDigestFilterAndInstances(t *testing.T) {
+func TestPreparedDigestFilterAndRows(t *testing.T) {
 	m84 := metricsWithVersion("8.4.13", "8.4.13")
 	m96 := metricsWithVersion("9.6.0", "9.6.0")
 	maria := metricsWithVersion("11.8.1", "11.8.1-MariaDB")
@@ -50,8 +51,9 @@ func TestPreparedDigestFilterAndInstances(t *testing.T) {
 	if preparedDigestFilter(m96) != "" {
 		t.Error("no filter without eBPF")
 	}
-	if !includePreparedFromInstances(m84) || includePreparedFromInstances(m96) || !includePreparedFromInstances(maria) {
-		t.Error("performance_schema mode: prepared_statements_instances rows only before MySQL 9.6")
+	// Without eBPF no prepared rows are produced and the database is not queried.
+	if rows := querycollect.PreparedRowsHourly(context.Background(), nil, t.Logf); rows != nil {
+		t.Errorf("performance_schema mode: got %d prepared rows, want none", len(rows))
 	}
 
 	querycollect.SetActive(querycollect.NewAggregator())
@@ -61,8 +63,5 @@ func TestPreparedDigestFilterAndInstances(t *testing.T) {
 	}
 	if f := preparedDigestFilter(m96); !strings.Contains(f, "NOT LIKE 'EXECUTE %'") {
 		t.Errorf("filter %q", f)
-	}
-	if !includePreparedFromInstances(m96) {
-		t.Error("eBPF rows are always included")
 	}
 }

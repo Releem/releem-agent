@@ -186,11 +186,3 @@ func preparedDigestFilter(metrics *models.Metrics) string {
 	}
 	return " WHERE IFNULL(digest_text, '') NOT LIKE 'EXECUTE %' AND IFNULL(digest_text, '') NOT LIKE 'PREPARE %' AND IFNULL(digest_text, '') NOT LIKE 'DEALLOCATE %'"
 }
-
-// includePreparedFromInstances tells whether prepared-statement rows are
-// added to the hourly payload: always with eBPF; from
-// prepared_statements_instances only before MySQL 9.6, where the digest table
-// does not have them.
-func includePreparedFromInstances(metrics *models.Metrics) bool {
-	return querycollect.Active() != nil || !serverVersionAtLeast(metrics, "9.6")
-}

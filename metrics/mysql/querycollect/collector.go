@@ -3,7 +3,6 @@ package querycollect
 import (
 	"context"
 	"database/sql"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -53,36 +52,22 @@ func RunResolver(ctx context.Context, a *Aggregator, db func() *sql.DB, every ti
 	}
 }
 
-// fallbackSent remembers which prepared digests had their text sent in
-// performance_schema mode.
-var fallbackSent = struct {
-	sync.Mutex
-	sent, pending map[uint64]bool
-}{sent: map[uint64]bool{}, pending: map[uint64]bool{}}
-
-// PreparedRowsHourly returns the hourly prepared-statement rows: from the
-// eBPF aggregator when it runs, otherwise from prepared_statements_instances.
+// PreparedRowsHourly returns the hourly prepared-statement rows from the eBPF
+// aggregator, with SUM_* counters from prepared_statements_instances. Without
+// eBPF it returns nil: prepared_statements_instances alone only shows
+// statements that are still allocated, with counters that drop when they are
+// closed, which is not usable as statistics.
 func PreparedRowsHourly(ctx context.Context, db *sql.DB, logf func(string, ...interface{})) []models.MetricGroupValue {
+	a := Active()
+	if a == nil {
+		return nil
+	}
 	psi, err := ReadPreparedInstances(ctx, db)
 	if err != nil {
 		logf("query collection: reading prepared_statements_instances failed: %v", err)
 		psi = nil
 	}
-	if a := Active(); a != nil {
-		return HourlyRows(a.Rows(true), psi)
-	}
-	if len(psi) == 0 {
-		return nil
-	}
-	fallbackSent.Lock()
-	defer fallbackSent.Unlock()
-	rows := FallbackRows(psi, fallbackSent.sent)
-	for key := range psi {
-		if !fallbackSent.sent[key] {
-			fallbackSent.pending[key] = true
-		}
-	}
-	return rows
+	return HourlyRows(a.Rows(true), psi)
 }
 
 // ConfirmHourlySent is called after the hourly payload was delivered.
@@ -90,12 +75,6 @@ func ConfirmHourlySent() {
 	if a := Active(); a != nil {
 		a.ConfirmSent()
 	}
-	fallbackSent.Lock()
-	for k := range fallbackSent.pending {
-		fallbackSent.sent[k] = true
-	}
-	fallbackSent.pending = map[uint64]bool{}
-	fallbackSent.Unlock()
 }
 
 // PreparedRowsMinute returns the per-minute prepared-statement rows of the

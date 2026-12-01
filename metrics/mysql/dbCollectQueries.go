@@ -189,7 +189,8 @@ func (DBCollectQueriesOptimization *DBCollectQueriesOptimization) GetMetrics(met
 		rows.Close()
 	}
 
-	if includePreparedFromInstances(metrics) {
+	// Prepared statements captured by eBPF (nothing without eBPF).
+	{
 		logger := DBCollectQueriesOptimization.logger
 		for _, row := range querycollect.PreparedRowsHourly(context.Background(), models.DB, func(f string, a ...interface{}) { logger.V(5).Infof(f, a...) }) {
 			schema, _ := row["schema_name"].(string)

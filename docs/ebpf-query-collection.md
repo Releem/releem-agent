@@ -33,7 +33,7 @@ Log lines start with `Query collection:`.
 |---|---|---|
 | Latency histogram of all statements (`DB.Metrics.QueriesHistogram`, every minute) | every `COM_QUERY` and `COM_STMT_EXECUTE`, from the first request read to the first response write | `events_statements_histogram_global` (MySQL 8.0+) |
 | Prepared statements in `DB.Queries` (every minute: calls, avg, sum) | per digest, from eBPF | — |
-| Prepared statements in `DB.Queries` (hourly: all columns) | calls/time/first/last seen from eBPF, `SUM_*` from `prepared_statements_instances`, slowest execution of the hour with its parameters as `query_text` | `prepared_statements_instances` (MySQL < 9.6) |
+| Prepared statements in `DB.Queries` (hourly: all columns) | calls/time/first/last seen from eBPF, `SUM_*` from `prepared_statements_instances`, slowest execution of the hour with its parameters as `query_text` | — |
 | Regular statements | performance_schema, unchanged | performance_schema, unchanged |
 
 Prepared rows use `query_id = "prepared_" + 16 hex digits` (FNV-1a 64 of the
@@ -56,9 +56,11 @@ is [0, 10 us), bucket i starts at 10 us x 10^((i-1)/50). Counts are
 cumulative and sparse (`{"bucket": count}`), so histograms from eBPF and from
 `events_statements_histogram_global` can be merged by adding counts.
 
-On MySQL 9.6+, where binary prepared statements also appear in the digest
-table as `EXECUTE <query>`, those digest rows are dropped while eBPF runs, and
-`prepared_statements_instances` rows are not added in performance_schema mode.
+Without eBPF, binary prepared statements are not reported on MySQL <= 9.5
+and MariaDB: `prepared_statements_instances` only shows statements that are
+still allocated, and its counters drop when they are closed. On MySQL 9.6+,
+where they also appear in the digest table as `EXECUTE <query>`, those digest
+rows are sent as usual without eBPF and dropped while eBPF runs.
 
 ## How it works
 
