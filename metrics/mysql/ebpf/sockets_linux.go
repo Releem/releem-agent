@@ -41,8 +41,12 @@ func newSockets(pid uint32, exclude []uint16) *sockets {
 func (s *sockets) excluded(fd uint32) bool {
 	target, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", s.pid, fd))
 	if err != nil {
-		// Already closed; nothing to trace.
-		return true
+		// Already closed. Its events are still in the ring buffer behind
+		// this one: a short connection (connect, a few statements, quit)
+		// often closes before the reader gets here, and excluding it would
+		// drop all of its statements. Keep it; the protocol parser rejects
+		// what is not the classic protocol.
+		return false
 	}
 	if !strings.HasPrefix(target, "socket:[") {
 		return true
