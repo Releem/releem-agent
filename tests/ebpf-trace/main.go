@@ -26,11 +26,24 @@ func main() {
 	port := flag.Int("port", 3306, "mysqld port used to pick the process")
 	dsn := flag.String("dsn", "", "DSN for resolving pre-existing statements (optional)")
 	tls := flag.Bool("tls", false, "parse TLS connections through libssl uprobes")
+	pidFlag := flag.Uint("pid", 0, "trace this mysqld pid instead of looking it up")
 	flag.Parse()
 
-	pid, err := ebpf.FindMysqldPID(*port, "")
-	if err != nil {
-		log.Fatal(err)
+	var db *sql.DB
+	if *dsn != "" {
+		var err error
+		if db, err = sql.Open("mysql", *dsn); err != nil {
+			log.Fatal(err)
+		}
+	}
+	pid := uint32(*pidFlag)
+	if pid == 0 {
+		// With -dsn the process is found the way the agent finds it: by the
+		// server side of the DSN's connection.
+		var err error
+		if pid, err = ebpf.FindMysqldPIDForConn(context.Background(), db, *port, ""); err != nil {
+			log.Fatal(err)
+		}
 	}
 	agg := querycollect.NewAggregator()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -41,11 +54,7 @@ func main() {
 	}
 	defer tr.Close()
 	log.Printf("tracing mysqld pid %d", pid)
-	if *dsn != "" {
-		db, err := sql.Open("mysql", *dsn)
-		if err != nil {
-			log.Fatal(err)
-		}
+	if db != nil {
 		go querycollect.RunResolver(ctx, agg, func() *sql.DB { return db }, 5*time.Second, log.Printf)
 	}
 	t := time.NewTicker(*interval)

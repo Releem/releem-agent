@@ -23,7 +23,8 @@ and uses performance_schema:
 - the agent runs as root (or with `CAP_BPF` + `CAP_PERFMON`);
 - `instance_type=local` and `mysql_host` is local (127.0.0.1, localhost, a
   unix socket path or a local address);
-- MySQL/Percona 5.7+ or MariaDB 10.4+, and a local `mysqld`/`mariadbd` process.
+- MySQL/Percona 5.7+ or MariaDB 10.4+, and a local `mysqld`/`mariadbd` process,
+  on the host or in a container (see [MySQL in containers](#mysql-in-containers)).
 
 Log lines start with `Query collection:`.
 
@@ -74,6 +75,8 @@ rows are sent as usual without eBPF and dropped while eBPF runs.
   `COM_STMT_EXECUTE` parameters of all types, query attributes).
 - `metrics/mysql/digest`: one-pass, allocation-free normalizer (about 0.8 us
   per statement), shared with future regular-query collection.
+- A connection that closes before the agent has classified its socket (a
+  client that connects, runs a few statements and quits) is still parsed.
 - `metrics/mysql/querycollect`: per-connection state, digest table,
   histograms, payload rows. Statements prepared before the agent started are
   resolved from performance_schema: `socket_instances.SOCKET_ID` is the
@@ -186,6 +189,70 @@ other process on the host: the uprobes are attached for the mysqld pid
 only, so the breakpoints are not installed in other processes that use the
 same libssl.
 
+## MySQL in containers
+
+The agent runs on the host; `mysqld` or `mariadbd` runs in a container
+(Docker, Podman, a Kubernetes pod on the same node). Configure the agent with
+the published port, as for any local server:
+
+```hcl
+# releem.conf
+instance_type="local"
+mysql_host="127.0.0.1"
+mysql_port="33063"   # docker run -p 33063:3306 ...
+ebpf_query_collection=true
+```
+
+**Which process is traced.** A host can run several servers: a host
+`mysqld` and containers that all listen on 3306 inside their own network
+namespaces, with docker-proxy holding the published ports on the host. The
+port from the configuration does not identify the process, so the agent
+uses its own connection instead: it asks the server for the client port of
+that connection (`information_schema.PROCESSLIST.HOST` of
+`CONNECTION_ID()`) and looks for the process whose sockets
+(`/proc/<pid>/net/tcp`) hold the server side of it. This works behind
+docker-proxy and with any number of containers (checked), and by the same
+logic with iptables port forwarding and host networking (not checked).
+
+When the server is not a local process at all, for example a proxy on
+localhost in front of a remote server, no local process owns the
+connection and eBPF is not used:
+
+```
+Query collection: eBPF is not available (the server the agent is connected to is not a local mysqld/mariadbd process (...)); using performance_schema
+```
+
+Over a unix socket (`mysql_host` is a socket path) the server reports no
+client port. Then the agent traces the only `mysqld`/`mariadbd` on the host,
+or the only one that has that socket path open; with several candidates it
+uses performance_schema:
+
+```
+Query collection: eBPF is not available (several mysqld processes found ([...]) and 0 of them listen on port 0 / "/run/mysqld-c1/mysqld.sock"); using performance_schema
+```
+
+A socket bind-mounted from a container has a different path inside it, so
+with several servers on the host connect the agent over TCP.
+
+**TLS.** The container's `libssl` is opened through `/proc/<pid>/root`, so
+the OpenSSL of the image is used whatever the host has. Images with OpenSSL
+1.0.2 (MySQL 5.7), 1.1 and 3 work.
+
+**What the host needs** is the same as without containers: kernel BTF and
+the agent running as root (or with `CAP_BPF` + `CAP_PERFMON`). Nothing is
+installed in the container.
+
+**The agent in a container** (instead of on the host) is not tested. It
+would need the host PID namespace (`--pid=host`), `CAP_BPF`, `CAP_PERFMON`
+and `CAP_SYS_RESOURCE` (or `--privileged`), and `/sys/kernel/btf` and
+`/sys/kernel/tracing` from the host.
+
+Checked on Ubuntu 24.04 (kernel 6.8) with Docker and docker-proxy: a host
+MySQL 8.0.46 and containers with MySQL 5.7.44, MariaDB 11.8.6 and MariaDB
+12.3.2 on one host. Every server was found by its connection, and counts
+over TCP and TLS, through the published port and from clients inside the
+container (TCP and the unix socket), matched what was executed.
+
 ## Database privileges
 
 `SELECT` on `performance_schema.socket_instances`, `threads`,
@@ -213,8 +280,8 @@ make -C metrics/mysql/ebpf generate   # runs clang + bpf2go in Docker
 
 - Compressed connections, TLS connections without `ebpf_tls=true`, and TLS
   with a static or non-OpenSSL library are not parsed (counted as opaque).
-- If mysqld restarts, the tracer keeps watching the old process; restart the
-  agent.
+- If mysqld restarts (or its container is recreated), the tracer keeps
+  watching the old process; restart the agent.
 - Time is measured to the first response packet; queueing in a thread pool
   before the first read is not included.
 - After an agent restart the cumulative eBPF counters start from zero.

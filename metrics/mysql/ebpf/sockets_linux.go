@@ -26,8 +26,9 @@ type sockets struct {
 }
 
 type sockInfo struct {
-	port uint16
-	path string
+	port    uint16 // local TCP port
+	remPort uint16 // remote TCP port
+	path    string // unix socket path
 }
 
 func newSockets(pid uint32, exclude []uint16) *sockets {
@@ -108,11 +109,15 @@ func scanTCP(path string, out map[uint64]sockInfo) {
 		if err != nil {
 			continue
 		}
+		var remPort uint64
+		if j := strings.LastIndexByte(fields[2], ':'); j >= 0 {
+			remPort, _ = strconv.ParseUint(fields[2][j+1:], 16, 16)
+		}
 		inode, err := strconv.ParseUint(fields[9], 10, 64)
 		if err != nil || inode == 0 {
 			continue
 		}
-		out[inode] = sockInfo{port: uint16(port)}
+		out[inode] = sockInfo{port: uint16(port), remPort: uint16(remPort)}
 	}
 }
 
@@ -140,67 +145,4 @@ func scanUnix(path string, out map[uint64]sockInfo) {
 		}
 		out[inode] = sockInfo{path: p}
 	}
-}
-
-// FindMysqldPID returns the pid of the local mysqld/mariadbd. With several
-// candidates, the one listening on port (or the unix socket path) wins.
-func FindMysqldPID(port int, socketPath string) (uint32, error) {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return 0, err
-	}
-	var candidates []uint32
-	for _, e := range entries {
-		pid, err := strconv.ParseUint(e.Name(), 10, 32)
-		if err != nil {
-			continue
-		}
-		comm, err := os.ReadFile(filepath.Join("/proc", e.Name(), "comm"))
-		if err != nil {
-			continue
-		}
-		switch strings.TrimSpace(string(comm)) {
-		case "mysqld", "mariadbd":
-			candidates = append(candidates, uint32(pid))
-		}
-	}
-	switch len(candidates) {
-	case 0:
-		return 0, fmt.Errorf("no local mysqld/mariadbd process found")
-	case 1:
-		return candidates[0], nil
-	}
-	for _, pid := range candidates {
-		if listensOn(pid, port, socketPath) {
-			return pid, nil
-		}
-	}
-	return 0, fmt.Errorf("several mysqld processes found (%v) and none listens on port %d / %s", candidates, port, socketPath)
-}
-
-func listensOn(pid uint32, port int, socketPath string) bool {
-	byInode := map[uint64]sockInfo{}
-	base := fmt.Sprintf("/proc/%d/net/", pid)
-	scanTCP(base+"tcp", byInode)
-	scanTCP(base+"tcp6", byInode)
-	scanUnix(base+"unix", byInode)
-	fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
-	if err != nil {
-		return false
-	}
-	for _, fd := range fds {
-		target, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", pid, fd.Name()))
-		if err != nil || !strings.HasPrefix(target, "socket:[") {
-			continue
-		}
-		inode, _ := strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(target, "socket:["), "]"), 10, 64)
-		info, ok := byInode[inode]
-		if !ok {
-			continue
-		}
-		if (port > 0 && int(info.port) == port) || (socketPath != "" && info.path == socketPath) {
-			return true
-		}
-	}
-	return false
 }

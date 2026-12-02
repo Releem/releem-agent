@@ -38,7 +38,9 @@ func StartQueryCollection(logger logging.Logger, cfg *config.Config) func() {
 		socket = cfg.MysqlHost
 		port = 0
 	}
-	pid, err := ebpf.FindMysqldPID(port, socket)
+	findCtx, findCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	pid, err := ebpf.FindMysqldPIDForConn(findCtx, models.DB, port, socket)
+	findCancel()
 	if err != nil {
 		logger.Warningf("Query collection: eBPF is not available (%v); using performance_schema", err)
 		return noop

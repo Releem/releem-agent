@@ -4,6 +4,7 @@ package ebpf
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"runtime"
@@ -40,3 +41,8 @@ func (t *Tracer) Close() {}
 
 // FindMysqldPID always fails on this platform.
 func FindMysqldPID(int, string) (uint32, error) { return 0, Check() }
+
+// FindMysqldPIDForConn always fails on this platform.
+func FindMysqldPIDForConn(context.Context, *sql.DB, int, string) (uint32, error) {
+	return 0, Check()
+}
