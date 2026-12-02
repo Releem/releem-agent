@@ -67,10 +67,7 @@ func ReadPreparedInstances(ctx context.Context, db *sql.DB) (map[uint64]*Prepare
 		}
 		schema = schemaOrNull(schema)
 		buf = digest.Normalize(buf[:0], []byte(text))
-		key := digest.Hash(schema, buf)
-		if key == otherKey || key == unknownKey {
-			key += 2
-		}
+		key := digestKey(schema, buf)
 		p := out[key]
 		if p == nil {
 			p = &PreparedInstance{Key: key, Schema: schema, Digest: string(buf), SQLText: text, Sums: make([]uint64, len(SumColumns))}

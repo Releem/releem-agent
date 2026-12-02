@@ -392,10 +392,7 @@ func (a *Aggregator) execute(c *conn, ev Event, req []byte, failed bool, now tim
 func (a *Aggregator) entryFor(c *conn, s *stmt) *entry {
 	if s.keySchema != c.schema || s.key == 0 {
 		s.keySchema = c.schema
-		s.key = digest.Hash(c.schema, []byte(s.digest))
-		if s.key == otherKey || s.key == unknownKey {
-			s.key += 2
-		}
+		s.key = digestKey(c.schema, []byte(s.digest))
 	}
 	e := a.digests[s.key]
 	if e == nil {
@@ -569,6 +566,23 @@ type Row struct {
 	First, Last time.Time
 	Example     string
 	Histogram   map[string]uint64
+}
+
+// digestKey is the digest table key of a digest text in schema; the two
+// values reserved for the special rows are moved out of the way.
+func digestKey(schema string, digestText []byte) uint64 {
+	key := digest.Hash(schema, digestText)
+	if key == otherKey || key == unknownKey {
+		key += 2
+	}
+	return key
+}
+
+// PreparedQueryID returns the query_id that DB.Queries rows carry for a
+// prepared statement with this text, prepared on a connection whose default
+// database is schema ("" when the connection has none).
+func PreparedQueryID(schema, sql string) string {
+	return queryID(digestKey(schemaOrNull(schema), digest.Normalize(nil, []byte(sql))))
 }
 
 func queryID(key uint64) string {

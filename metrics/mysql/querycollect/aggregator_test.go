@@ -78,6 +78,9 @@ func TestPreparedStatementFlow(t *testing.T) {
 	if !strings.HasPrefix(r.QueryID, QueryIDPrefix) || len(r.QueryID) != len(QueryIDPrefix)+16 {
 		t.Fatalf("query id: %q", r.QueryID)
 	}
+	if id := PreparedQueryID("shop", "SELECT * FROM orders WHERE id = ?"); id != r.QueryID {
+		t.Fatalf("PreparedQueryID = %q, row has %q", id, r.QueryID)
+	}
 
 	// Every hourly row carries the digest text; the example is per hour.
 	rows = a.Rows(true)
