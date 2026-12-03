@@ -2397,6 +2397,39 @@ exit 0
     [[ "$output" == *'ALTER ROLE "releem" IN DATABASE "first" SET search_path'* ]]
 }
 
+@test "connection admin grant supports MariaDB and MySQL and is optional on older servers" {
+    load_install_functions
+    RELEEM_MYSQL_LOGIN=
+    RELEEM_MYSQL_PASSWORD=
+    RELEEM_QUERY_OPTIMIZATION=
+    mysql_user_host=localhost
+    connection_string=
+    mysqladmincmd=fake_mysqladmin
+    fake_mysqladmin() { echo "mysqld is alive"; }
+    setup_mysql_root_password_option() { :; }
+    mysql_root_connection_successful() { :; }
+    grant_mysql_performance_schema() { :; }
+    mysql_root_exec() {
+        case "$1" in
+            "GRANT CONNECTION ADMIN "*) printf '%s\n' "$1" >>"${TEST_TMPDIR}/grants"; [[ "$server" == mariadb ]] ;;
+            "GRANT CONNECTION_ADMIN "*) printf '%s\n' "$1" >>"${TEST_TMPDIR}/grants"; [[ "$server" == mysql ]] ;;
+            *) return 0 ;;
+        esac
+    }
+    for server in mariadb mysql legacy; do
+        : >"${TEST_TMPDIR}/grants"
+        run create_mysql_user
+        [ "$status" -eq 0 ]
+        [[ "$output" == *"Created new user"* ]]
+        grep -Fx "GRANT CONNECTION ADMIN ON *.* TO 'releem'@'localhost';" "${TEST_TMPDIR}/grants"
+        if [[ "$server" == mariadb ]]; then
+            [ "$(wc -l <"${TEST_TMPDIR}/grants")" -eq 1 ]
+        else
+            grep -Fx "GRANT CONNECTION_ADMIN ON *.* TO 'releem'@'localhost';" "${TEST_TMPDIR}/grants"
+        fi
+    done
+}
+
 @test "performance_schema grants continue after missing table when discovery fails" {
     load_install_functions
     mysql_root_exec() {

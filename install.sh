@@ -771,6 +771,11 @@ GRANT SELECT ON *.* TO ${releem_mysql_account};"
             # granted, in one session; missing ones mean an older server.
             grant_mysql_performance_schema "${releem_mysql_account}"
 
+            # MariaDB and MySQL use different names for this optional privilege.
+            mysql_root_exec "GRANT CONNECTION ADMIN ON *.* TO ${releem_mysql_account};" >/dev/null 2>&1 ||
+                mysql_root_exec "GRANT CONNECTION_ADMIN ON *.* TO ${releem_mysql_account};" >/dev/null 2>&1 ||
+                true
+
             # SYSTEM_VARIABLES_ADMIN (MySQL 8.0+) or SUPER, to apply without restarting.
             if ! mysql_root_exec "GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO ${releem_mysql_account};" 2>/dev/null &&
                ! mysql_root_exec "GRANT SUPER ON *.* TO ${releem_mysql_account};"
