@@ -136,8 +136,8 @@ func TestPGTableCacheDoesNotCacheInitialFailure(t *testing.T) {
 		m := pgTableCacheMetrics("app")
 		return m, g.GetMetrics(m)
 	}
-	if m, err := collect(); err == nil {
-		t.Fatal("initial table-size failure must be returned")
+	if m, err := collect(); err != nil {
+		t.Fatalf("initial table-size failure must not discard configuration metrics: %v", err)
 	} else if m.DB.Metrics.Engine != nil {
 		t.Fatal("initial failure published incomplete size aggregates")
 	}
@@ -257,5 +257,55 @@ func TestPGMinuteTableSizesNeverRefreshMissingExpiredOrFailedCache(t *testing.T)
 	collect(true, true)
 	if fake.tableQueryCount() != calls+1 {
 		t.Fatal("full collection did not retry")
+	}
+}
+
+func TestPGTableCacheReportsAccessibleDatabasesWithoutCachingPartialSizes(t *testing.T) {
+	for _, failure := range []string{"connect denied", "size query failed", "size scan failed"} {
+		t.Run(failure, func(t *testing.T) {
+			fake := &pgTableCacheSQL{}
+			if failure == "connect denied" {
+				fake.deniedDatabase = "restricted"
+			} else if failure == "size scan failed" {
+				fake.failTableScanQuery = 2
+			} else {
+				fake.failTableQuery = 2
+			}
+			g := newPGTableCacheGatherer(t, &config.Config{}, fake)
+			collect := func(refresh bool) *models.Metrics {
+				t.Helper()
+				m := pgTableCacheMetrics("app", "restricted", "archive")
+				gatherer := NewDBMetricsConfigGatherer(g.logger, g.configuration, refresh, g.tableSizeCache, g.connections)
+				if err := gatherer.GetMetrics(m); err != nil {
+					t.Fatalf("GetMetrics(refresh=%t) = %v, want report to continue", refresh, err)
+				}
+				return m
+			}
+			partial := collect(true)
+			if partial.DB.Metrics.TotalTables != 4 || partial.DB.Metrics.Engine["BASE TABLE"]["Total Size"] != uint64(200) {
+				t.Fatalf("partial metrics = %#v, want both accessible databases (4 tables, 200 bytes)", partial.DB.Metrics)
+			}
+			if _, present := g.tableSizeCache.Peek(); present {
+				t.Fatal("partial snapshot was cached")
+			}
+			before := fake.tableQueryCount()
+			if minute := collect(false); minute.DB.Metrics.Engine != nil || fake.tableQueryCount() != before {
+				t.Fatal("minute report retried or published partial table sizes")
+			}
+			fake.mu.Lock()
+			fake.deniedDatabase, fake.failTableQuery, fake.failTableScanQuery = "", 0, 0
+			fake.mu.Unlock()
+			complete := collect(true)
+			if complete.DB.Metrics.TotalTables != 6 || complete.DB.Metrics.Engine["BASE TABLE"]["Total Size"] != uint64(300) {
+				t.Fatalf("successful retry = %#v, want 6 tables and 300 bytes", complete.DB.Metrics)
+			}
+			if _, present := g.tableSizeCache.Peek(); !present {
+				t.Fatal("successful retry was not cached")
+			}
+			before = fake.tableQueryCount()
+			if minute := collect(false); minute.DB.Metrics.TotalTables != 6 || fake.tableQueryCount() != before {
+				t.Fatal("minute report did not reuse the complete snapshot")
+			}
+		})
 	}
 }
