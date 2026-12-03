@@ -30,23 +30,6 @@ const (
 	cntTLSNoFD   = 2
 )
 
-// bpfConn mirrors struct conn in bpf/mysql.bpf.c (40 bytes).
-type bpfConn struct {
-	ReqTs      uint64
-	PartialTs  uint64
-	PartialLen uint32
-	Remaining  uint32
-	StmtID     uint32
-	State      uint8
-	Cmd        uint8
-	Pending    uint8
-	Partial    uint8
-	PartialSeq uint8
-	BadReads   uint8
-	TLS        uint8
-	_          [5]uint8
-}
-
 type bpfConnKey struct {
 	PID uint32
 	FD  uint32
@@ -143,6 +126,7 @@ func Start(ctx context.Context, agg *querycollect.Aggregator, opt Options) (*Tra
 		{"sys_enter_recvmsg", t.objs.EnterRecvmsg}, {"sys_exit_recvmsg", t.objs.ExitRecvmsg},
 		{"sys_enter_write", t.objs.EnterWrite}, {"sys_enter_sendto", t.objs.EnterSendto},
 		{"sys_enter_writev", t.objs.EnterWritev}, {"sys_enter_sendmsg", t.objs.EnterSendmsg},
+		{"sys_exit_write", t.objs.ExitWrite}, {"sys_exit_sendto", t.objs.ExitSendto}, {"sys_exit_writev", t.objs.ExitWritev}, {"sys_exit_sendmsg", t.objs.ExitSendmsg},
 		{"sys_exit_accept", t.objs.ExitAccept}, {"sys_exit_accept4", t.objs.ExitAccept4},
 		{"sys_enter_close", t.objs.EnterClose},
 	}
@@ -217,6 +201,7 @@ func (t *Tracer) dispatch(b []byte) {
 	ev := querycollect.Event{
 		Type:       b[0],
 		Cmd:        b[1],
+		Truncated:  b[3]&1 != 0,
 		Status:     b[2],
 		PID:        binary.LittleEndian.Uint32(b[4:]),
 		FD:         binary.LittleEndian.Uint32(b[8:]),
@@ -233,7 +218,7 @@ func (t *Tracer) dispatch(b []byte) {
 		delete(t.ignore, k)
 		if t.socks.excluded(ev.FD) {
 			t.ignore[k] = struct{}{}
-			_ = t.objs.Conns.Update(k, bpfConn{State: stExcluded}, cebpf.UpdateAny)
+			_ = t.objs.Conns.Update(k, mysqlConn{State: stExcluded}, cebpf.UpdateAny)
 			return
 		}
 	case querycollect.EvConnClose:

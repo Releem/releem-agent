@@ -26,6 +26,7 @@ const (
 
 // Event is one record from the tracer.
 type Event struct {
+	Truncated  bool
 	Type       uint8
 	Cmd        uint8
 	Status     uint8 // 0 ok, 1 error packet

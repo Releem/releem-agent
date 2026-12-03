@@ -17,6 +17,7 @@ type mysqlConn struct {
 	_          structs.HostLayout
 	ReqTs      uint64
 	PartialTs  uint64
+	ResponseTs uint64
 	PartialLen uint32
 	Remaining  uint32
 	StmtId     uint32
@@ -27,8 +28,11 @@ type mysqlConn struct {
 	PartialSeq uint8
 	BadReads   uint8
 	Tls        uint8
-	Pad        uint8
-	_          [4]byte
+	HdrUsed    uint8
+	Hdr        [4]uint8
+	RespUsed   uint8
+	Resp       [32]uint8
+	_          [7]byte
 }
 
 type mysqlConnKey struct {
@@ -54,10 +58,12 @@ type mysqlEvent struct {
 }
 
 type mysqlReadArgs struct {
-	_    structs.HostLayout
-	Buf  uint64
-	Fd   uint32
-	Kind uint32
+	_       structs.HostLayout
+	Buf     uint64
+	Fd      uint32
+	Kind    uint32
+	Count   uint64
+	EnterTs uint64
 }
 
 type mysqlSslCall struct {
@@ -105,6 +111,10 @@ const (
 	mysqlProgExitReadv        = "exit_readv"
 	mysqlProgExitRecvfrom     = "exit_recvfrom"
 	mysqlProgExitRecvmsg      = "exit_recvmsg"
+	mysqlProgExitSendmsg      = "exit_sendmsg"
+	mysqlProgExitSendto       = "exit_sendto"
+	mysqlProgExitWrite        = "exit_write"
+	mysqlProgExitWritev       = "exit_writev"
 	mysqlProgUprobeSslFree    = "uprobe_ssl_free"
 	mysqlProgUprobeSslPeek    = "uprobe_ssl_peek"
 	mysqlProgUprobeSslRead    = "uprobe_ssl_read"
@@ -174,6 +184,10 @@ type mysqlProgramSpecs struct {
 	ExitReadv        *ebpf.ProgramSpec `ebpf:"exit_readv"`
 	ExitRecvfrom     *ebpf.ProgramSpec `ebpf:"exit_recvfrom"`
 	ExitRecvmsg      *ebpf.ProgramSpec `ebpf:"exit_recvmsg"`
+	ExitSendmsg      *ebpf.ProgramSpec `ebpf:"exit_sendmsg"`
+	ExitSendto       *ebpf.ProgramSpec `ebpf:"exit_sendto"`
+	ExitWrite        *ebpf.ProgramSpec `ebpf:"exit_write"`
+	ExitWritev       *ebpf.ProgramSpec `ebpf:"exit_writev"`
 	UprobeSslFree    *ebpf.ProgramSpec `ebpf:"uprobe_ssl_free"`
 	UprobeSslPeek    *ebpf.ProgramSpec `ebpf:"uprobe_ssl_peek"`
 	UprobeSslRead    *ebpf.ProgramSpec `ebpf:"uprobe_ssl_read"`
@@ -276,6 +290,10 @@ type mysqlPrograms struct {
 	ExitReadv        *ebpf.Program `ebpf:"exit_readv"`
 	ExitRecvfrom     *ebpf.Program `ebpf:"exit_recvfrom"`
 	ExitRecvmsg      *ebpf.Program `ebpf:"exit_recvmsg"`
+	ExitSendmsg      *ebpf.Program `ebpf:"exit_sendmsg"`
+	ExitSendto       *ebpf.Program `ebpf:"exit_sendto"`
+	ExitWrite        *ebpf.Program `ebpf:"exit_write"`
+	ExitWritev       *ebpf.Program `ebpf:"exit_writev"`
 	UprobeSslFree    *ebpf.Program `ebpf:"uprobe_ssl_free"`
 	UprobeSslPeek    *ebpf.Program `ebpf:"uprobe_ssl_peek"`
 	UprobeSslRead    *ebpf.Program `ebpf:"uprobe_ssl_read"`
@@ -303,6 +321,10 @@ func (p *mysqlPrograms) Close() error {
 		p.ExitReadv,
 		p.ExitRecvfrom,
 		p.ExitRecvmsg,
+		p.ExitSendmsg,
+		p.ExitSendto,
+		p.ExitWrite,
+		p.ExitWritev,
 		p.UprobeSslFree,
 		p.UprobeSslPeek,
 		p.UprobeSslRead,
