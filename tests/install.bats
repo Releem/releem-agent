@@ -2396,3 +2396,17 @@ exit 0
     [ "$status" -ne 0 ]
     [[ "$output" == *'ALTER ROLE "releem" IN DATABASE "first" SET search_path'* ]]
 }
+
+@test "performance_schema grants continue after missing table when discovery fails" {
+    load_install_functions
+    mysql_root_exec() {
+        case "$1" in
+            SELECT*) return 1 ;;
+            *events_statements_histogram_global*) return 1 ;;
+            *) echo "$1" >> "${TEST_TMPDIR}/grants" ;;
+        esac
+    }
+    run grant_mysql_performance_schema "'releem'@'localhost'"
+    [ "$status" -eq 0 ]
+    grep -Fx "GRANT SELECT ON performance_schema.setup_consumers TO 'releem'@'localhost';" "${TEST_TMPDIR}/grants"
+}

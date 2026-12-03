@@ -693,6 +693,43 @@ ORDER BY nspname;"; then
     printf "\033[33m Rerun the installer after adding PostgreSQL schemas or objects so grants and search_path stay current.\033[0m\n"
 }
 
+function grant_mysql_performance_schema() {
+    local releem_mysql_account="$1" releem_ps_tables releem_ps_list existing_ps_tables ps_grants_sql ps_table
+                releem_ps_tables="events_statements_summary_by_digest table_io_waits_summary_by_index_usage file_summary_by_instance
+    events_statements_histogram_global events_statements_summary_global_by_event_name
+    socket_instances threads prepared_statements_instances events_statements_history setup_consumers"
+                releem_ps_list="'$(echo ${releem_ps_tables} | sed "s/ /','/g")'"
+                if existing_ps_tables=$(mysql_root_exec "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'performance_schema' AND TABLE_NAME IN (${releem_ps_list});" 2>/dev/null)
+                then
+                    existing_ps_tables=" $(echo "${existing_ps_tables}" | sed 1d | tr '\n' ' ') "
+                else
+                    for ps_table in ${releem_ps_tables}; do
+                        mysql_root_exec "GRANT SELECT ON performance_schema.${ps_table} TO ${releem_mysql_account};" ||
+                            printf 'Unable to grant SELECT on performance_schema.%s\n' "${ps_table}" >&2
+                    done
+                    return 0
+                fi
+                ps_grants_sql=""
+                for ps_table in ${releem_ps_tables}
+                do
+                    case "${existing_ps_tables}" in
+                        *" ${ps_table} "*)
+                            ps_grants_sql="${ps_grants_sql}GRANT SELECT ON performance_schema.${ps_table} TO ${releem_mysql_account};" ;;
+                        *)
+                            case "${ps_table}" in
+                                events_statements_summary_by_digest)
+                                    printf "\033[31m\n This database version is too old, and it doesn't collect SQL Queries Latency metrics. You will not see Latency on the Dashboard.\033[0m\n" ;;
+                                table_io_waits_summary_by_index_usage|file_summary_by_instance)
+                                    printf "\033[31m\n This database version is too old.\033[0m\n" ;;
+                            esac ;;
+                    esac
+                done
+                if [ -n "${ps_grants_sql}" ] && ! mysql_root_exec "${ps_grants_sql}"
+                then
+                    printf "\033[31m\n Error granting privileges on performance_schema tables.\033[0m\n"
+                fi
+}
+
 function create_mysql_user() {
     printf "\033[37m\n * Configuring the MySQL user for metrics collection.\033[0m\n"
     FLAG_SUCCESS=0
@@ -732,35 +769,7 @@ GRANT SELECT ON *.* TO ${releem_mysql_account};"
             # (connection and prepared statement resolution), sample queries
             # and statement consumers. Only the tables this server has are
             # granted, in one session; missing ones mean an older server.
-            releem_ps_tables="events_statements_summary_by_digest table_io_waits_summary_by_index_usage file_summary_by_instance
-events_statements_histogram_global events_statements_summary_global_by_event_name
-socket_instances threads prepared_statements_instances events_statements_history setup_consumers"
-            releem_ps_list="'$(echo ${releem_ps_tables} | sed "s/ /','/g")'"
-            if existing_ps_tables=$(mysql_root_exec "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'performance_schema' AND TABLE_NAME IN (${releem_ps_list});" 2>/dev/null)
-            then
-                existing_ps_tables=" $(echo "${existing_ps_tables}" | sed 1d | tr '\n' ' ') "
-            else
-                existing_ps_tables=" $(echo ${releem_ps_tables}) "
-            fi
-            ps_grants_sql=""
-            for ps_table in ${releem_ps_tables}
-            do
-                case "${existing_ps_tables}" in
-                    *" ${ps_table} "*)
-                        ps_grants_sql="${ps_grants_sql}GRANT SELECT ON performance_schema.${ps_table} TO ${releem_mysql_account};" ;;
-                    *)
-                        case "${ps_table}" in
-                            events_statements_summary_by_digest)
-                                printf "\033[31m\n This database version is too old, and it doesn't collect SQL Queries Latency metrics. You will not see Latency on the Dashboard.\033[0m\n" ;;
-                            table_io_waits_summary_by_index_usage|file_summary_by_instance)
-                                printf "\033[31m\n This database version is too old.\033[0m\n" ;;
-                        esac ;;
-                esac
-            done
-            if [ -n "${ps_grants_sql}" ] && ! mysql_root_exec "${ps_grants_sql}"
-            then
-                printf "\033[31m\n Error granting privileges on performance_schema tables.\033[0m\n"
-            fi
+            grant_mysql_performance_schema "${releem_mysql_account}"
 
             # SYSTEM_VARIABLES_ADMIN (MySQL 8.0+) or SUPER, to apply without restarting.
             if ! mysql_root_exec "GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO ${releem_mysql_account};" 2>/dev/null &&
