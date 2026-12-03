@@ -1,12 +1,14 @@
 package mysql
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"strings"
 	"time"
 
 	"github.com/Releem/mysqlconfigurer/config"
+	"github.com/Releem/mysqlconfigurer/metrics/mysql/querycollect"
 	"github.com/Releem/mysqlconfigurer/metrics/tablesize"
 	"github.com/Releem/mysqlconfigurer/models"
 	"github.com/Releem/mysqlconfigurer/utils"
@@ -60,8 +62,18 @@ func (DBMetricsBase *DBMetricsBaseGatherer) GetMetrics(metrics *models.Metrics) 
 			}
 			output[row.Name] = row.Value
 		}
-		metrics.DB.Metrics.Status = output
 		rows.Close()
+		// Collection time on the server clock, next to Uptime. The platform
+		// uses it with FIRST_SEEN of query rows to place counter resets that
+		// happen without a MySQL restart (eBPF counters restart with the
+		// agent, digest rows can be evicted or truncated).
+		var timestamp string
+		if err := models.DB.QueryRow("SELECT UNIX_TIMESTAMP()").Scan(&timestamp); err != nil {
+			DBMetricsBase.logger.Error(err)
+		} else {
+			output["timestamp"] = timestamp
+		}
+		metrics.DB.Metrics.Status = output
 	}
 	//status innodb engine
 	{
@@ -145,7 +157,7 @@ func (DBMetrics *DBMetricsGatherer) GetMetrics(metrics *models.Metrics) error {
 		var schema_name, query_id string
 		var calls, avg_time_us, sum_time_us int
 
-		rows, err := models.DB.Query("SELECT IFNULL(schema_name, 'NULL') as schema_name, IFNULL(digest, 'NULL') as query_id, count_star as calls, round(avg_timer_wait/1000000, 0) as avg_time_us, round(SUM_TIMER_WAIT/1000000, 0) as sum_time_us FROM performance_schema.events_statements_summary_by_digest")
+		rows, err := models.DB.Query("SELECT IFNULL(schema_name, 'NULL') as schema_name, IFNULL(digest, 'NULL') as query_id, count_star as calls, round(avg_timer_wait/1000000, 0) as avg_time_us, round(SUM_TIMER_WAIT/1000000, 0) as sum_time_us FROM performance_schema.events_statements_summary_by_digest" + preparedDigestFilter(metrics))
 		if err != nil {
 			if err != sql.ErrNoRows {
 				DBMetrics.logger.Error(err)
@@ -164,7 +176,15 @@ func (DBMetrics *DBMetricsGatherer) GetMetrics(metrics *models.Metrics) error {
 				return err
 			}
 		}
+		// Prepared statements captured by eBPF (cumulative, like the rows above).
+		output = append(output, querycollect.PreparedRowsMinute()...)
 		metrics.DB.Queries = output
+
+		if h, err := querycollect.QueriesHistogram(context.Background(), models.DB); err == nil {
+			metrics.DB.Metrics.QueriesHistogram = h
+		} else {
+			DBMetrics.logger.V(5).Info("queries histogram is not available: ", err)
+		}
 
 		// if len(output) != 0 {
 		// 	totalQueryCount := len(output)
