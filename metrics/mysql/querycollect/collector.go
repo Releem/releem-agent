@@ -44,11 +44,13 @@ func RunResolver(ctx context.Context, a *Aggregator, db func() *sql.DB, every ti
 		}
 		d := db()
 		if d == nil {
+			a.ApplyResolutions(resolutionsNotFound(us))
 			continue
 		}
 		rs, err := Resolve(ctx, d, us)
 		if err != nil {
 			logf("query collection: resolving connections failed: %v", err)
+			a.ApplyResolutions(resolutionsNotFound(us))
 			continue
 		}
 		a.ApplyResolutions(rs)

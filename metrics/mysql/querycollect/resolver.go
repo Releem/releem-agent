@@ -78,7 +78,7 @@ func Resolve(ctx context.Context, db *sql.DB, us []Unresolved) ([]Resolution, er
 	}
 	if needTexts {
 		rows, err = db.QueryContext(ctx, "SELECT OWNER_THREAD_ID, STATEMENT_ID, SQL_TEXT FROM performance_schema.prepared_statements_instances "+
-			"WHERE SQL_TEXT IS NOT NULL AND OWNER_THREAD_ID IN ("+inList(tids)+")")
+			"WHERE SQL_TEXT IS NOT NULL AND OCTET_LENGTH(SQL_TEXT) < @@performance_schema_max_sql_text_length AND OWNER_THREAD_ID IN ("+inList(tids)+")")
 		if err != nil {
 			return nil, err
 		}
@@ -102,10 +102,9 @@ func Resolve(ctx context.Context, db *sql.DB, us []Unresolved) ([]Resolution, er
 
 	out := make([]Resolution, 0, len(us))
 	for _, u := range us {
-		r := Resolution{PID: u.PID, FD: u.FD}
+		r := Resolution{Unresolved: u}
 		if tid, ok := threadByFD[u.FD]; ok {
-			r.Found = true
-			r.Schema = schemaByThread[tid]
+			r.Schema, r.Found = schemaByThread[tid]
 			r.StmtTexts = map[uint32]string{}
 			for _, id := range u.StmtIDs {
 				if t, ok := texts[tid][id]; ok {
@@ -121,7 +120,7 @@ func Resolve(ctx context.Context, db *sql.DB, us []Unresolved) ([]Resolution, er
 func resolutionsNotFound(us []Unresolved) []Resolution {
 	out := make([]Resolution, 0, len(us))
 	for _, u := range us {
-		out = append(out, Resolution{PID: u.PID, FD: u.FD})
+		out = append(out, Resolution{Unresolved: u})
 	}
 	return out
 }

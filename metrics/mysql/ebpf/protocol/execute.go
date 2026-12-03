@@ -81,20 +81,26 @@ var ErrNoTypes = errors.New("protocol: parameter types are unknown")
 // one that consumes the packet exactly wins.
 func ParseExecute(p []byte, numParams int, cached []ParamType, caps uint32, capsKnown bool) (Execute, error) {
 	if !capsKnown {
-		e, err := parseExecute(p, numParams, cached, false, true)
+		e, err := parseExecute(p, numParams, cached, false, true, false)
 		if err == nil {
 			return e, nil
 		}
-		e2, err2 := parseExecute(p, numParams, cached, true, true)
+		e2, err2 := parseExecute(p, numParams, cached, true, true, false)
 		if err2 == nil {
 			return e2, nil
 		}
 		return e, err
 	}
-	return parseExecute(p, numParams, cached, caps&ClientQueryAttributes != 0, false)
+	return parseExecute(p, numParams, cached, caps&ClientQueryAttributes != 0, false, false)
 }
 
-func parseExecute(p []byte, numParams int, cached []ParamType, qa, exact bool) (Execute, error) {
+// ExecuteTypes reads type changes without formatting values on the hot path.
+func ExecuteTypes(p []byte, numParams int, cached []ParamType, caps uint32) ([]ParamType, error) {
+	e, err := parseExecute(p, numParams, cached, caps&ClientQueryAttributes != 0, false, true)
+	return e.Types, err
+}
+
+func parseExecute(p []byte, numParams int, cached []ParamType, qa, exact, typesOnly bool) (Execute, error) {
 	var e Execute
 	e.QueryAttributes = qa
 	if len(p) < 10 || p[0] != ComStmtExecute {
@@ -158,6 +164,9 @@ func parseExecute(p []byte, numParams int, cached []ParamType, qa, exact bool) (
 		return e, ErrNoTypes
 	}
 	e.Types = types[:count]
+	if typesOnly {
+		return e, nil
+	}
 	e.Literals = make([]string, numParams)
 	for i := 0; i < count; i++ {
 		if bitmap[i/8]&(1<<(uint(i)%8)) != 0 {

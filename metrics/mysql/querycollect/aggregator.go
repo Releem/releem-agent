@@ -65,15 +65,17 @@ type stmt struct {
 	types     []protocol.ParamType
 	longData  bool
 
-	// cached digest key for the schema it was last executed in
-	keySchema string
-	key       uint64
+	// Empty schema means the prepare-time database is unknown.
+	schema      string
+	schemaEpoch uint64
+	key         uint64
 
 	// executions while the text or the schema is still unknown
 	pending   stats
 	attempts  int
 	slowRaw   []byte // payload of the slowest pending execution
 	slowRawNs uint64
+	slowTypes []protocol.ParamType
 }
 
 type stats struct {
@@ -127,14 +129,16 @@ func (s *stats) merge(o *stats) {
 }
 
 type conn struct {
-	schema      string
-	schemaKnown bool
-	caps        uint32
-	capsKnown   bool
-	opaque      bool
-	pendingCmd  uint8
-	pendingReq  []byte
-	stmts       map[uint32]*stmt
+	schema           string
+	schemaKnown      bool
+	caps             uint32
+	capsKnown        bool
+	opaque           bool
+	schemaEpoch      uint64
+	pendingTruncated bool
+	pendingCmd       uint8
+	pendingReq       []byte
+	stmts            map[uint32]*stmt
 }
 
 type example struct {
@@ -209,8 +213,7 @@ func (a *Aggregator) Handle(ev Event) {
 	k := connKey{ev.PID, ev.FD}
 	switch ev.Type {
 	case EvConnNew:
-		delete(a.opaque, k)
-		delete(a.tls, k)
+		a.dropConn(k)
 		a.conns[k] = &conn{stmts: map[uint32]*stmt{}}
 	case EvConnClose:
 		a.dropConn(k)
@@ -298,6 +301,7 @@ func (a *Aggregator) request(k connKey, ev Event) {
 		a.dropConn(k)
 		return
 	}
+	c.pendingTruncated = ev.Truncated
 	c.pendingCmd = ev.Payload[0]
 	c.pendingReq = append(c.pendingReq[:0], ev.Payload...)
 }
@@ -318,14 +322,19 @@ func (a *Aggregator) complete(k connKey, ev Event) {
 	c.pendingCmd = 0
 	switch ev.Cmd {
 	case protocol.ComInitDB:
-		if !failed && len(req) > 1 {
-			c.schema, c.schemaKnown = string(req[1:]), true
+		if !failed {
+			c.schemaEpoch++
+			c.schema, c.schemaKnown = "", false
+			if len(req) > 1 && !c.pendingTruncated {
+				c.schema, c.schemaKnown = string(req[1:]), true
+			}
 		}
 	case protocol.ComQuery:
 		if !failed && len(req) > 1 {
 			if q, err := protocol.QueryText(req, c.caps, c.capsKnown); err == nil {
 				if db := protocol.UseSchema(q); db != "" {
-					c.schema, c.schemaKnown = db, true
+					c.schemaEpoch++
+					c.schema, c.schemaKnown = db, !c.pendingTruncated
 				}
 			}
 		}
@@ -335,14 +344,16 @@ func (a *Aggregator) complete(k connKey, ev Event) {
 				a.flushPending(c, s, true)
 			}
 			c.stmts = map[uint32]*stmt{}
-			if ev.Cmd == protocol.ComChangeUser {
-				// The new default schema is not parsed; ask the resolver.
-				c.schemaKnown = false
-			}
+			c.schemaEpoch++
+			c.schemaKnown = false
 		}
 	case protocol.ComStmtPrepare:
-		if !failed && len(req) > 1 {
-			a.prepare(c, ev.StmtID, int(ev.NumParams), req[1:])
+		if !failed {
+			var text []byte
+			if len(req) > 1 {
+				text = req[1:]
+			}
+			a.prepare(c, ev.StmtID, int(ev.NumParams), text)
 		}
 	case protocol.ComStmtExecute:
 		a.execute(c, ev, req, failed, now)
@@ -350,16 +361,24 @@ func (a *Aggregator) complete(k connKey, ev Event) {
 }
 
 func (a *Aggregator) prepare(c *conn, id uint32, numParams int, text []byte) {
-	if len(text) > maxStmtText {
-		text = text[:maxStmtText]
+	s := &stmt{schemaEpoch: c.schemaEpoch, numParams: numParams}
+	if c.schemaKnown {
+		s.schema = c.schema
 	}
-	s := &stmt{known: true, numParams: numParams, text: append([]byte(nil), text...)}
-	a.buf = digest.Normalize(a.buf[:0], s.text)
-	s.digest = string(a.buf)
+	if !c.pendingTruncated && len(text) > 0 && len(text) <= maxStmtText {
+		a.setText(s, text)
+	}
 	if old := c.stmts[id]; old != nil {
 		a.flushPending(c, old, true)
 	}
 	c.stmts[id] = s
+}
+
+func (a *Aggregator) setText(s *stmt, text []byte) {
+	s.known = true
+	s.text = append([]byte(nil), text...)
+	a.buf = digest.Normalize(a.buf[:0], s.text)
+	s.digest = string(a.buf)
 }
 
 func (a *Aggregator) execute(c *conn, ev Event, req []byte, failed bool, now time.Time) {
@@ -368,39 +387,62 @@ func (a *Aggregator) execute(c *conn, ev Event, req []byte, failed bool, now tim
 		id, _ = protocol.StmtID(req)
 	}
 	s := c.stmts[id]
-	if s == nil {
-		s = &stmt{}
-		c.stmts[id] = s
-	}
-	if !s.known || !c.schemaKnown {
-		s.pending.add(ev.DurationNs, failed, now)
-		if ev.DurationNs > s.slowRawNs && len(req) > 0 && !s.longData {
-			s.slowRawNs = ev.DurationNs
-			s.slowRaw = append(s.slowRaw[:0], req...)
+	if s == nil || (s.schema == "" && s.schemaEpoch != c.schemaEpoch) {
+		// A later thread-schema lookup cannot recover the database at PREPARE.
+		if s != nil {
+			a.flushPending(c, s, true)
+			s.longData = false
 		}
-		s.longData = false
+		a.special(unknownKey).st.add(ev.DurationNs, failed, now)
 		return
 	}
-	e := a.entryFor(c, s)
-	e.st.add(ev.DurationNs, failed, now)
-	if ev.DurationNs > e.slow.durNs || s.types == nil {
-		a.maybeExample(c, s, e, req, ev.DurationNs)
+	var entry *entry
+	if s.known && s.schema != "" {
+		entry = a.entryFor(s)
+		entry.st.add(ev.DurationNs, failed, now)
+	}
+	cached := s.types
+	canSample := !s.longData && !c.pendingTruncated
+	if entry != nil {
+		canSample = canSample && ev.DurationNs > entry.slow.durNs
+	}
+	if c.capsKnown && (entry == nil || !canSample) {
+		s.types, _ = protocol.ExecuteTypes(req, s.numParams, cached, c.caps)
+	} else {
+		x, err := protocol.ParseExecute(req, s.numParams, cached, c.caps, c.capsKnown)
+		s.types = x.Types
+		if err == nil {
+			if x.QueryAttributes {
+				c.caps |= protocol.ClientQueryAttributes
+			}
+			c.capsKnown = true
+			if entry != nil && canSample {
+				recordExample(s, entry, x, ev.DurationNs)
+			}
+		}
+	}
+	if entry == nil {
+		s.pending.add(ev.DurationNs, failed, now)
+		if ev.DurationNs > s.slowRawNs && len(req) > 0 && canSample {
+			s.slowRawNs = ev.DurationNs
+			s.slowRaw = append(s.slowRaw[:0], req...)
+			s.slowTypes = cached
+		}
 	}
 	s.longData = false
 }
 
 // entryFor returns the digest entry of a resolved statement.
-func (a *Aggregator) entryFor(c *conn, s *stmt) *entry {
-	if s.keySchema != c.schema || s.key == 0 {
-		s.keySchema = c.schema
-		s.key = digestKey(c.schema, []byte(s.digest))
+func (a *Aggregator) entryFor(s *stmt) *entry {
+	if s.key == 0 {
+		s.key = digestKey(s.schema, []byte(s.digest))
 	}
 	e := a.digests[s.key]
 	if e == nil {
 		if len(a.digests) >= MaxDigests {
 			return a.special(otherKey)
 		}
-		e = &entry{schema: c.schema, digest: s.digest}
+		e = &entry{schema: s.schema, digest: s.digest}
 		a.digests[s.key] = e
 	}
 	return e
@@ -415,28 +457,7 @@ func (a *Aggregator) special(key uint64) *entry {
 	return e
 }
 
-// maybeExample parses the parameters of an execution, caches their types
-// and keeps the rendered statement if it is the slowest so far.
-func (a *Aggregator) maybeExample(c *conn, s *stmt, e *entry, req []byte, durNs uint64) {
-	if len(req) == 0 {
-		return
-	}
-	x, err := protocol.ParseExecute(req, s.numParams, s.types, c.caps, c.capsKnown)
-	if err != nil {
-		return
-	}
-	if x.NewTypes {
-		s.types = x.Types
-	}
-	if !c.capsKnown {
-		if x.QueryAttributes {
-			c.caps |= protocol.ClientQueryAttributes
-		}
-		c.capsKnown = true
-	}
-	if s.longData || durNs <= e.slow.durNs {
-		return
-	}
+func recordExample(s *stmt, e *entry, x protocol.Execute, durNs uint64) {
 	if sql, ok := digest.Substitute(s.text, x.Literals); ok {
 		e.slow = example{durNs: durNs, sql: sql}
 	}
@@ -451,18 +472,21 @@ func (a *Aggregator) flushPending(c *conn, s *stmt, force bool) {
 	}
 	var e *entry
 	switch {
-	case s.known && c.schemaKnown:
-		e = a.entryFor(c, s)
+	case s.known && s.schema != "":
+		e = a.entryFor(s)
 	case force:
 		e = a.special(unknownKey)
 	default:
 		return
 	}
 	e.st.merge(&s.pending)
-	if s.known && c.schemaKnown && s.slowRawNs > e.slow.durNs {
-		a.maybeExample(c, s, e, s.slowRaw, s.slowRawNs)
+	if s.known && s.schema != "" && s.slowRawNs > e.slow.durNs {
+		if x, err := protocol.ParseExecute(s.slowRaw, s.numParams, s.slowTypes, c.caps, c.capsKnown); err == nil {
+			recordExample(s, e, x, s.slowRawNs)
+		}
 	}
 	s.pending = stats{}
+	s.slowTypes = nil
 	s.slowRaw = nil
 	s.slowRawNs = 0
 }
@@ -472,6 +496,10 @@ type Unresolved struct {
 	PID, FD    uint32
 	NeedSchema bool
 	StmtIDs    []uint32
+	// Pointers identify the connection and statement lifetimes across the asynchronous lookup.
+	connection  *conn
+	statements  map[uint32]*stmt
+	schemaEpoch uint64
 }
 
 // Unresolved lists connections with an unknown schema or statements whose
@@ -484,22 +512,17 @@ func (a *Aggregator) Unresolved() []Unresolved {
 		if c.opaque {
 			continue
 		}
-		u := Unresolved{PID: k.pid, FD: k.fd, NeedSchema: !c.schemaKnown}
+		u := Unresolved{PID: k.pid, FD: k.fd, NeedSchema: !c.schemaKnown, connection: c, schemaEpoch: c.schemaEpoch, statements: map[uint32]*stmt{}}
 		for id, s := range c.stmts {
-			if !s.known && s.pending.calls > 0 {
+			if s.pending.calls == 0 {
+				continue
+			}
+			u.statements[id] = s
+			if !s.known {
 				u.StmtIDs = append(u.StmtIDs, id)
 			}
 		}
-		hasPending := len(u.StmtIDs) > 0
-		if !hasPending && u.NeedSchema {
-			for _, s := range c.stmts {
-				if s.pending.calls > 0 {
-					hasPending = true
-					break
-				}
-			}
-		}
-		if hasPending {
+		if len(u.statements) > 0 {
 			out = append(out, u)
 		}
 	}
@@ -508,7 +531,7 @@ func (a *Aggregator) Unresolved() []Unresolved {
 
 // Resolution is what the resolver found for one connection.
 type Resolution struct {
-	PID, FD uint32
+	Unresolved
 	// Found is false when the connection is unknown to performance_schema.
 	Found     bool
 	Schema    string // "" if unknown
@@ -522,31 +545,28 @@ func (a *Aggregator) ApplyResolutions(rs []Resolution) {
 	defer a.mu.Unlock()
 	for _, r := range rs {
 		c := a.conns[connKey{r.PID, r.FD}]
-		if c == nil {
+		if c == nil || c != r.connection {
 			continue
 		}
-		if r.Found && !c.schemaKnown {
+		if r.Found && r.schemaEpoch == c.schemaEpoch && !c.schemaKnown {
 			c.schema, c.schemaKnown = schemaOrNull(r.Schema), true
 		}
-		for id, s := range c.stmts {
-			if !s.known {
-				if text, ok := r.StmtTexts[id]; ok {
-					t := []byte(text)
-					if len(t) > maxStmtText {
-						t = t[:maxStmtText]
-					}
-					s.known = true
-					s.text = t
-					a.buf = digest.Normalize(a.buf[:0], t)
-					s.digest = string(a.buf)
-					s.numParams = digest.CountPlaceholders(t)
-				} else if s.pending.calls > 0 {
-					s.attempts++
-				}
+		for id, s := range r.statements {
+			if c.stmts[id] != s {
+				continue
 			}
-			if s.known && c.schemaKnown {
+			if s.schema == "" && s.schemaEpoch == c.schemaEpoch && c.schemaKnown {
+				s.schema = c.schema
+			}
+			if text := r.StmtTexts[id]; !s.known && len(text) > 0 && len(text) <= maxStmtText {
+				a.setText(s, []byte(text))
+			}
+			if s.known && s.schema != "" {
 				a.flushPending(c, s, false)
-			} else if s.attempts >= resolveAttempts {
+				continue
+			}
+			s.attempts++
+			if s.attempts >= resolveAttempts {
 				a.flushPending(c, s, true)
 			}
 		}

@@ -97,7 +97,7 @@ func TestPreparedStatementFlow(t *testing.T) {
 	}
 }
 
-func TestSchemaChangesSplitDigests(t *testing.T) {
+func TestStatementKeepsPrepareSchema(t *testing.T) {
 	a := newAggregator(fixedClock())
 	a.run(Event{Type: EvHandshake, FD: 1, Payload: handshake("a")})
 	a.run(prepareEvents(1, 1, "select 1 from t where x = ?")...)
@@ -112,7 +112,7 @@ func TestSchemaChangesSplitDigests(t *testing.T) {
 	for _, r := range a.Rows(false) {
 		schemas[r.Schema] = true
 	}
-	if len(schemas) != 3 || !schemas["a"] || !schemas["b"] || !schemas["c"] {
+	if len(schemas) != 1 || !schemas["a"] || a.Rows(false)[0].Calls != 3 {
 		t.Fatalf("schemas: %v", schemas)
 	}
 	// COM_QUERY executions count in the global histogram too.
@@ -121,43 +121,24 @@ func TestSchemaChangesSplitDigests(t *testing.T) {
 	}
 }
 
-func TestPreExistingConnectionIsResolved(t *testing.T) {
+func TestPreExistingStatementCannotProvePrepareSchema(t *testing.T) {
 	a := newAggregator(fixedClock())
 	// No handshake, no PREPARE: the connection existed before the agent.
 	a.run(execEvents(20, 5, 3, 4*time.Millisecond, 0)...)
 	a.run(execEvents(20, 5, 8, 6*time.Millisecond, 0)...)
-	if len(a.Rows(false)) != 0 {
-		t.Fatal("unresolved executions must not be reported yet")
-	}
-	us := a.Unresolved()
-	if len(us) != 1 || !us[0].NeedSchema || len(us[0].StmtIDs) != 1 || us[0].StmtIDs[0] != 5 {
-		t.Fatalf("unresolved: %+v", us)
-	}
-	a.ApplyResolutions([]Resolution{{PID: 0, FD: 20, Found: true, Schema: "shop",
-		StmtTexts: map[uint32]string{5: "SELECT name FROM users WHERE id = ?"}}})
-	rows := a.Rows(true)
-	if len(rows) != 1 || rows[0].Calls != 2 || rows[0].Schema != "shop" {
-		t.Fatalf("rows: %+v", rows)
-	}
-	if rows[0].Example != "SELECT name FROM users WHERE id = 8" {
-		t.Fatalf("example: %q", rows[0].Example)
-	}
 	if len(a.Unresolved()) != 0 {
-		t.Fatal("nothing left to resolve")
+		t.Fatal("pre-existing statement queued for resolution")
 	}
-	// Later executions go straight to the digest.
-	a.run(execEvents(20, 5, 1, time.Millisecond, 0)...)
-	if rows := a.Rows(false); rows[0].Calls != 3 {
-		t.Fatalf("calls %d", rows[0].Calls)
+	rows := a.Rows(true)
+	if len(rows) != 1 || rows[0].QueryID != "prepared_unknown" || rows[0].Calls != 2 || rows[0].Example != "" {
+		t.Fatalf("pre-existing prepare schema is unknown: %+v", rows)
 	}
+
 }
 
 func TestUnresolvedGoesToUnknownRow(t *testing.T) {
 	a := newAggregator(fixedClock())
 	a.run(execEvents(30, 9, 1, time.Millisecond, 0)...)
-	for i := 0; i < resolveAttempts; i++ {
-		a.ApplyResolutions([]Resolution{{FD: 30, Found: true, Schema: "x"}})
-	}
 	rows := a.Rows(false)
 	if len(rows) != 1 || rows[0].QueryID != QueryIDPrefix+"unknown" || rows[0].Calls != 1 {
 		t.Fatalf("rows: %+v", rows)
@@ -170,7 +151,7 @@ func TestCloseAndOpaque(t *testing.T) {
 	a.run(prepareEvents(1, 1, "select ?")...)
 	a.run(Event{Type: EvRequest, FD: 1, Payload: []byte{protocol.ComStmtClose, 1, 0, 0, 0}})
 	a.run(execEvents(1, 1, 1, time.Millisecond, 0)...) // unknown again after close
-	if len(a.Rows(false)) != 0 {
+	if rows := a.Rows(false); len(rows) != 1 || rows[0].QueryID != "prepared_unknown" {
 		t.Fatal("closed statement must be forgotten")
 	}
 	a.run(Event{Type: EvOpaque, FD: 2})
@@ -273,5 +254,102 @@ func TestBucketIndexMatchesPerformanceSchema(t *testing.T) {
 	}
 	if q := Quantile(h, 0.999); q < 47000 || q > 53000 {
 		t.Fatalf("p99.9 %f", q)
+	}
+}
+
+func TestFasterExecuteUpdatesTypeCache(t *testing.T) {
+	a := newAggregator(fixedClock())
+	a.run(Event{Type: EvHandshake, FD: 1, Payload: handshake("db")})
+	a.run(prepareEvents(1, 1, "SELECT ?")...)
+	a.run(execEvents(1, 1, 7, 5*time.Millisecond, 0)...)
+	for _, tc := range []struct {
+		suffix   []byte
+		duration time.Duration
+	}{
+		{[]byte{0, 1, protocol.TypeTiny, 0, 8}, time.Millisecond},
+		{[]byte{0, 0, 9}, 9 * time.Millisecond},
+	} {
+		ev := execEvents(1, 1, 0, tc.duration, 0)
+		ev[0].Payload = append(ev[0].Payload[:10], tc.suffix...)
+		a.run(ev...)
+	}
+	if got := a.Rows(true)[0].Example; got != "SELECT 9" {
+		t.Fatal(got)
+	}
+}
+
+func TestResolverIgnoresReusedIdentities(t *testing.T) {
+	for _, replaceConnection := range []bool{true, false} {
+		a := newAggregator(fixedClock())
+		a.run(Event{Type: EvHandshake, FD: 3, Payload: handshake("shop")})
+		truncated := prepareEvents(3, 1, "SELECT ?")
+		truncated[0].Truncated = true
+		a.run(truncated...)
+		a.run(execEvents(3, 1, 1, time.Millisecond, 0)...)
+		stale := Resolution{Unresolved: a.Unresolved()[0], Found: true, StmtTexts: map[uint32]string{1: "SELECT ? FROM old_table"}}
+		if replaceConnection {
+			a.run(Event{Type: EvConnClose, FD: 3}, Event{Type: EvHandshake, FD: 3, Payload: handshake("other")})
+		}
+		a.run(truncated...)
+		a.run(execEvents(3, 1, 2, time.Millisecond, 0)...)
+		a.ApplyResolutions([]Resolution{stale})
+		if us := a.Unresolved(); len(us) != 1 || len(us[0].StmtIDs) != 1 {
+			t.Fatalf("stale result applied: %+v", us)
+		}
+		a.ApplyResolutions([]Resolution{{Unresolved: a.Unresolved()[0], Found: true, StmtTexts: map[uint32]string{1: "SELECT ? FROM new_table"}}})
+		rows := a.Rows(true)
+		if len(rows) != 2 {
+			t.Fatal(rows)
+		}
+		for _, r := range rows {
+			if r.QueryID != "prepared_unknown" && r.Example != "SELECT 2 FROM new_table" {
+				t.Fatal(r)
+			}
+		}
+	}
+}
+
+func TestMissingPrepareSchemaExpires(t *testing.T) {
+	a := newAggregator(fixedClock())
+	a.run(prepareEvents(3, 1, "SELECT ?")...)
+	a.run(execEvents(3, 1, 1, time.Millisecond, 0)...)
+	a.run(Event{Type: EvRequest, FD: 3, Payload: append([]byte{protocol.ComInitDB}, "new"...)}, Event{Type: EvComplete, FD: 3, Cmd: protocol.ComInitDB})
+	for i := 0; i < resolveAttempts; i++ {
+		a.ApplyResolutions(resolutionsNotFound(a.Unresolved()))
+	}
+	rows := a.Rows(true)
+	if len(rows) != 1 || rows[0].QueryID != "prepared_unknown" || rows[0].Calls != 1 || rows[0].Example != "" {
+		t.Fatal(rows)
+	}
+}
+
+func TestHourlyCountersSurviveStatementClose(t *testing.T) {
+	a := newAggregator(fixedClock())
+	a.run(Event{Type: EvHandshake, FD: 1, Payload: handshake("shop")})
+	for _, id := range []uint32{1, 2} {
+		a.run(prepareEvents(1, id, "SELECT ?")...)
+		a.run(execEvents(1, id, 1, time.Millisecond, 1)...)
+	}
+	for _, id := range []byte{1, 2} {
+		a.run(Event{Type: EvRequest, FD: 1, Payload: []byte{protocol.ComStmtClose, id, 0, 0, 0}})
+		rows := HourlyRows(a.Rows(true))
+		if len(rows) != 1 || rows[0]["calls"] != 2 || rows[0]["SUM_ERRORS"] != uint64(2) || rows[0]["SUM_ROWS_SENT"] != nil {
+			t.Fatal(rows)
+		}
+	}
+}
+
+func TestInitDBWithMissingNameInvalidatesSchema(t *testing.T) {
+	a := newAggregator(fixedClock())
+	a.run(Event{Type: EvHandshake, FD: 1, Payload: handshake("old")}, Event{Type: EvRequest, FD: 1, Payload: []byte{protocol.ComInitDB}, Truncated: true}, Event{Type: EvComplete, FD: 1, Cmd: protocol.ComInitDB})
+	a.run(prepareEvents(1, 1, "SELECT ?")...)
+	a.run(execEvents(1, 1, 1, time.Millisecond, 0)...)
+	us := a.Unresolved()
+	if len(us) != 1 || !us[0].NeedSchema || us[0].schemaEpoch != 1 || len(a.Rows(false)) != 0 {
+		t.Fatal(us)
+	}
+	a.ApplyResolutions([]Resolution{{Unresolved: us[0], Found: true, Schema: "new"}})
+	if rows := a.Rows(false); len(rows) != 1 || rows[0].Schema != "new" {
+		t.Fatal(rows)
 	}
 }

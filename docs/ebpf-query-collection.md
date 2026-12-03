@@ -78,10 +78,9 @@ rows are sent as usual without eBPF and dropped while eBPF runs.
 - A connection that closes before the agent has classified its socket (a
   client that connects, runs a few statements and quits) is still parsed.
 - `metrics/mysql/querycollect`: per-connection state, digest table,
-  histograms, payload rows. Statements prepared before the agent started are
-  resolved from performance_schema: `socket_instances.SOCKET_ID` is the
-  server-side fd and `prepared_statements_instances.STATEMENT_ID` is the
-  protocol statement id.
+  histograms, payload rows. Digest identity uses the database at PREPARE.
+  Incomplete templates can be recovered from performance_schema. Executions
+  whose prepare-time database cannot be established go to `prepared_unknown`.
 
 ## TLS connections
 
