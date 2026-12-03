@@ -138,6 +138,11 @@ func (programm *Programm) run() error {
 			exitRunWithError(err.Error())
 		}
 		system.LogAWSRDSDiscovery(logger, "startup", metadata)
+		// RDS omits the endpoint until the instance is available (for example
+		// while it is being created or restored); agents before 1.25.2 crashed here.
+		if metadata.Endpoint == "" {
+			exitRunWithError(fmt.Sprintf("RDS DB instance %q has no endpoint yet (status %q). Start Releem Agent after the instance becomes available.", configuration.AwsRDSDB, metadata.InstanceStatus))
+		}
 
 		configuration.Hostname = configuration.AwsRDSDB
 		switch metadata.DatabaseType() {
