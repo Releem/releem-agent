@@ -48,9 +48,11 @@ type gcpOSMetrics struct {
 }
 
 type gcpCPU struct {
-	Utilization float64 `json:"utilization"`
-	Usage       float64 `json:"usage"`
-	Total       float64 `json:"total"`
+	UsageSeconds *float64 `json:"usage_seconds,omitempty"`
+
+	Utilization *float64 `json:"utilization"`
+	Usage       float64  `json:"usage"`
+	Total       float64  `json:"total"`
 }
 
 type gcpDiskIO struct {
@@ -88,6 +90,7 @@ type gcpSwap struct {
 }
 
 var gcpAvailableMetrics = map[string]string{
+	"cpu.interval_seconds":   "cloudsql.googleapis.com/database/cpu/usage_time",
 	"cpu.reserved_cores":     "cloudsql.googleapis.com/database/cpu/reserved_cores",
 	"cpu.utilization":        "cloudsql.googleapis.com/database/cpu/utilization",
 	"memory.quota":           "cloudsql.googleapis.com/database/memory/quota",
@@ -171,7 +174,7 @@ func (gcpmetrics *GCPCloudSQLEnhancedMetricsGatherer) GetMetrics(metrics *models
 	metricsMap["DiskIO"] = parsedMetrics.DiskIO
 
 	// CPU load average
-	metricsMap["CPU"] = parsedMetrics.CPU
+	metricsMap["CPU"] = models.MetricGroupValue{"CPUUtilization": parsedMetrics.CPU}
 
 	info["Host"] = models.MetricGroupValue{
 		"InstanceType":    "gcp/cloudsql",
@@ -239,10 +242,11 @@ func (gcpmetrics *GCPCloudSQLEnhancedMetricsGatherer) collectRecentMetrics(ctx c
 		if key != "" && len(ts.Points) > 0 {
 			// Get the latest (first) point only
 			point := ts.Points[0]
-			if point.Value.GetDoubleValue() != 0 {
-				results[key] = point.Value.GetDoubleValue()
-			} else if point.Value.GetInt64Value() != 0 {
-				results[key] = float64(point.Value.GetInt64Value())
+			switch v := point.GetValue().GetValue().(type) {
+			case *monitoringpb.TypedValue_DoubleValue:
+				results[key] = v.DoubleValue
+			case *monitoringpb.TypedValue_Int64Value:
+				results[key] = float64(v.Int64Value)
 			}
 		}
 	}
@@ -299,9 +303,10 @@ func (gcpmetrics *GCPCloudSQLEnhancedMetricsGatherer) buildOSMetrics(instance *s
 		DataDiskType:   dataDiskType,
 
 		CPU: gcpCPU{
-			Utilization: getMetric("cpu.utilization", 0),
-			Usage:       getMetric("cpu.usage_time", 0),
-			Total:       getMetric("cpu.reserved_cores", 0),
+			UsageSeconds: optionalCPUValue(getMetric("cpu.interval_seconds", -1)),
+			Utilization:  optionalCPUValue(getMetric("cpu.utilization", -1)),
+			Usage:        getMetric("cpu.usage_time", 0),
+			Total:        getMetric("cpu.reserved_cores", 0),
 		},
 
 		DiskIO: []gcpDiskIO{
