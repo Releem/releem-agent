@@ -222,17 +222,9 @@ connection and eBPF is not used:
 Query collection: eBPF is not available (the server the agent is connected to is not a local mysqld/mariadbd process (...)); using performance_schema
 ```
 
-Over a unix socket (`mysql_host` is a socket path) the server reports no
-client port. Then the agent traces the only `mysqld`/`mariadbd` on the host,
-or the only one that has that socket path open; with several candidates it
-uses performance_schema:
-
-```
-Query collection: eBPF is not available (several mysqld processes found ([...]) and 0 of them listen on port 0 / "/run/mysqld-c1/mysqld.sock"); using performance_schema
-```
-
-A socket bind-mounted from a container has a different path inside it, so
-with several servers on the host connect the agent over TCP.
+For a Unix socket the agent checks the peer PID with `SO_PEERCRED`.
+A proxy or an unverified TCP connection causes fallback to performance_schema,
+including when only one local mysqld is running.
 
 **TLS.** The container's `libssl` is opened through `/proc/<pid>/root`, so
 the OpenSSL of the image is used whatever the host has. Images with OpenSSL

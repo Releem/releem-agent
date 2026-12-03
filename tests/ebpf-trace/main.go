@@ -18,7 +18,7 @@ import (
 
 	"github.com/Releem/mysqlconfigurer/metrics/mysql/ebpf"
 	"github.com/Releem/mysqlconfigurer/metrics/mysql/querycollect"
-	_ "github.com/go-sql-driver/mysql"
+	driver "github.com/go-sql-driver/mysql"
 )
 
 func main() {
@@ -30,8 +30,15 @@ func main() {
 	flag.Parse()
 
 	var db *sql.DB
+	var socket string
 	if *dsn != "" {
-		var err error
+		cfg, err := driver.ParseDSN(*dsn)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if cfg.Net == "unix" {
+			socket = cfg.Addr
+		}
 		if db, err = sql.Open("mysql", *dsn); err != nil {
 			log.Fatal(err)
 		}
@@ -41,7 +48,7 @@ func main() {
 		// With -dsn the process is found the way the agent finds it: by the
 		// server side of the DSN's connection.
 		var err error
-		if pid, err = ebpf.FindMysqldPIDForConn(context.Background(), db, *port, ""); err != nil {
+		if pid, err = ebpf.FindMysqldPIDForConn(context.Background(), db, *port, socket); err != nil {
 			log.Fatal(err)
 		}
 	}

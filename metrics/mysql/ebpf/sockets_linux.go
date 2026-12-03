@@ -26,9 +26,10 @@ type sockets struct {
 }
 
 type sockInfo struct {
-	port    uint16 // local TCP port
-	remPort uint16 // remote TCP port
-	path    string // unix socket path
+	listening bool
+	port      uint16 // local TCP port
+	remPort   uint16 // remote TCP port
+	path      string // unix socket path
 }
 
 func newSockets(pid uint32, exclude []uint16) *sockets {
@@ -117,7 +118,7 @@ func scanTCP(path string, out map[uint64]sockInfo) {
 		if err != nil || inode == 0 {
 			continue
 		}
-		out[inode] = sockInfo{port: uint16(port), remPort: uint16(remPort)}
+		out[inode] = sockInfo{listening: fields[3] == "0A", port: uint16(port), remPort: uint16(remPort)}
 	}
 }
 
@@ -143,6 +144,6 @@ func scanUnix(path string, out map[uint64]sockInfo) {
 		if len(fields) >= 8 {
 			p = fields[7]
 		}
-		out[inode] = sockInfo{path: p}
+		out[inode] = sockInfo{listening: fields[3] == "00010000", path: p}
 	}
 }

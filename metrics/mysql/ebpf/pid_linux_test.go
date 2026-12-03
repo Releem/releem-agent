@@ -3,6 +3,8 @@
 package ebpf
 
 import (
+	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -38,7 +40,7 @@ func TestScanTCPRemotePort(t *testing.T) {
 	}
 	got := map[uint64]sockInfo{}
 	scanTCP(path, got)
-	if got[1111] != (sockInfo{port: 3306}) {
+	if got[1111] != (sockInfo{port: 3306, listening: true}) {
 		t.Errorf("listening socket: %+v", got[1111])
 	}
 	if got[2222] != (sockInfo{port: 3306, remPort: 40000}) {
@@ -47,7 +49,23 @@ func TestScanTCPRemotePort(t *testing.T) {
 }
 
 func TestPickListeningSingleCandidate(t *testing.T) {
-	if pid, err := pickListening([]uint32{42}, 3306, ""); err != nil || pid != 42 {
-		t.Fatalf("pickListening = %d, %v", pid, err)
+	path := filepath.Join(t.TempDir(), "mysql.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	pid := uint32(os.Getpid())
+	if got, err := unixPeerPID(context.Background(), path, []uint32{pid}); err != nil || got != pid {
+		t.Fatal(got, err)
+	}
+	if got, err := unixPeerPID(context.Background(), path, []uint32{pid + 1}); err == nil || got != 0 {
+		t.Fatal("proxy accepted", got, err)
+	}
+	if got, err := pickListening([]uint32{pid}, 0, path); err != nil || got != pid {
+		t.Fatalf("listener = %d, %v", got, err)
+	}
+	if got, err := pickListening([]uint32{pid}, 0, path+".proxy"); err == nil || got != 0 {
+		t.Fatalf("unrelated listener = %d, %v", got, err)
 	}
 }

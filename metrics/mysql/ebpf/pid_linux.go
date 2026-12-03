@@ -6,6 +6,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"golang.org/x/sys/unix"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,24 +24,54 @@ import (
 // docker-proxy, and refuses when the server is not a local process at all
 // (a proxy on localhost in front of a remote server).
 //
-// Over a unix socket, or when the server cannot be asked, it falls back to
-// FindMysqldPID with port and socketPath.
+// Unix connections require a verified listener for the configured socket.
 func FindMysqldPIDForConn(ctx context.Context, db *sql.DB, port int, socketPath string) (uint32, error) {
 	candidates, err := mysqldCandidates()
 	if err != nil {
 		return 0, err
 	}
-	if db != nil {
-		pid, found, err := pidByConnection(ctx, db, candidates)
-		if found || err != nil {
-			return pid, err
+	if socketPath != "" {
+		return unixPeerPID(ctx, socketPath, candidates)
+	}
+	if db == nil {
+		return pickListening(candidates, port, "")
+	}
+	pid, found, err := pidByConnection(ctx, db, candidates)
+	if found || err != nil {
+		return pid, err
+	}
+	return 0, fmt.Errorf("cannot verify the connected TCP peer")
+}
+
+// SO_PEERCRED identifies the actual listener, including across bind mounts.
+func unixPeerPID(ctx context.Context, path string, candidates []uint32) (uint32, error) {
+	conn, err := new(net.Dialer).DialContext(ctx, "unix", path)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	raw, err := conn.(*net.UnixConn).SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var peer *unix.Ucred
+	var sockErr error
+	if err := raw.Control(func(fd uintptr) { peer, sockErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) }); err != nil {
+		return 0, err
+	}
+	if sockErr != nil {
+		return 0, sockErr
+	}
+	for _, pid := range candidates {
+		if peer.Pid > 0 && uint32(peer.Pid) == pid {
+			return pid, nil
 		}
 	}
-	return pickListening(candidates, port, socketPath)
+	return 0, fmt.Errorf("unix socket %q belongs to pid %d outside the mysqld candidates", path, peer.Pid)
 }
 
 // pidByConnection returns found=false when the connection is not TCP or the
-// server cannot be asked, so the caller falls back to listening sockets.
+// server cannot be asked, so the caller cannot verify the owner.
 func pidByConnection(ctx context.Context, db *sql.DB, candidates []uint32) (uint32, bool, error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -70,7 +102,7 @@ func pidByConnection(ctx context.Context, db *sql.DB, candidates []uint32) (uint
 		unreadable = unreadable || !ok
 	}
 	switch {
-	case len(owners) == 1:
+	case len(owners) == 1 && !unreadable:
 		return owners[0], true, nil
 	case len(owners) == 0 && unreadable:
 		// Without access to every candidate's descriptors (not root) the
@@ -96,8 +128,8 @@ func hostPort(host string) (uint16, bool) {
 	return uint16(p), true
 }
 
-// FindMysqldPID returns the pid of the local mysqld/mariadbd: the only one,
-// or the only one listening on port (or the unix socket path).
+// FindMysqldPID returns the PID of the local mysqld/mariadbd
+// uniquely listening on port or the Unix socket path.
 func FindMysqldPID(port int, socketPath string) (uint32, error) {
 	candidates, err := mysqldCandidates()
 	if err != nil {
@@ -133,15 +165,29 @@ func mysqldCandidates() ([]uint32, error) {
 }
 
 func pickListening(candidates []uint32, port int, socketPath string) (uint32, error) {
-	if len(candidates) == 1 {
-		return candidates[0], nil
-	}
+
 	var matched []uint32
 	for _, pid := range candidates {
-		if has, _ := hasSocket(pid, func(s sockInfo) bool {
-			return (port > 0 && int(s.port) == port) || (socketPath != "" && s.path == socketPath)
+		if has, readable := hasSocket(pid, func(s sockInfo) bool {
+			if !s.listening {
+				return false
+			}
+			if socketPath == "" {
+				return port > 0 && int(s.port) == port
+			}
+			if !filepath.IsAbs(s.path) {
+				return false
+			}
+			local, err := os.Stat(socketPath)
+			if err != nil {
+				return false
+			}
+			other, err := os.Stat(filepath.Join("/proc", strconv.Itoa(int(pid)), "root", s.path))
+			return err == nil && os.SameFile(local, other)
 		}); has {
 			matched = append(matched, pid)
+		} else if !readable {
+			return 0, fmt.Errorf("cannot verify listening sockets for pid %d", pid)
 		}
 	}
 	if len(matched) == 1 {
@@ -149,7 +195,7 @@ func pickListening(candidates []uint32, port int, socketPath string) (uint32, er
 	}
 	// Ports and paths are per network/mount namespace: containers can all
 	// listen on 3306, so more than one match is as unusable as none.
-	return 0, fmt.Errorf("several mysqld processes found (%v) and %d of them listen on port %d / %q", candidates, len(matched), port, socketPath)
+	return 0, fmt.Errorf("of mysqld candidates %v, %d listen on port %d / %q", candidates, len(matched), port, socketPath)
 }
 
 // hasSocket reports whether pid has an open socket for which match is true;
