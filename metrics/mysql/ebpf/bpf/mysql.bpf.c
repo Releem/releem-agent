@@ -558,10 +558,15 @@ static __always_inline int handle_write(__u32 tgid, __u32 fd, const __u8 *buf, _
 		c->response_ts = ts;
 	if (used >= 13)
 		return 0;
-	__u8 take = n < 13 - used ? n : 13 - used;
+	__u32 take = 13 - used;
+	if (n < take)
+		take = n;
+	// Keep the constant bound visible to older BPF verifiers after optimization.
+	asm volatile("" : "+r"(take));
+	take &= 15;
 	if (!take)
 		return 0;
-	if (bpf_probe_read_user(c->resp + (used & 15), take & 15, buf)) {
+	if (bpf_probe_read_user(c->resp + (used & 15), take, buf)) {
 		mark_opaque(c, &k);
 		return 1;
 	}
