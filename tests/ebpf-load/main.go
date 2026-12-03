@@ -28,8 +28,10 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"math/rand"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,11 +72,19 @@ func main() {
 	tag := flag.String("tag", "load", "marker in -mode select statements: letters, digits, _")
 	duration := flag.Duration("duration", 30*time.Second, "how long to run")
 	conns := flag.Int("conns", 4, "parallel connections")
-	qps := flag.Float64("qps", 0, "total executions per second over all connections (0: as fast as possible)")
+	qps := flag.String("qps", "0", "total executions per second over all connections (0: as fast as possible)")
 	hold := flag.Duration("hold", 0, "prepare, wait this long, then execute")
+	startFile := flag.String("start-file", "", "after preparing all connections, wait up to -hold for this file before executing")
 	setup := flag.Bool("setup", true, "-mode table: create and fill the ebpf_load table")
 	printSQL := flag.String("print", "", "run this query, print the first column of the first row and exit")
 	flag.Parse()
+	interval, err := executionInterval(*qps, *conns)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if *duration <= 0 || *hold < 0 || (*startFile != "" && *hold <= 0) {
+		log.Fatal("invalid duration or hold")
+	}
 
 	cfg, err := config(*dsn, *user, *network, *addr, *dbName, *tlsMode)
 	if err != nil {
@@ -119,10 +129,6 @@ func main() {
 	before := globalStatus(ctx, db)
 
 	stats := make([]counters, len(statements))
-	interval := time.Duration(0)
-	if *qps > 0 {
-		interval = time.Duration(float64(*conns) / *qps * float64(time.Second))
-	}
 	var prepared sync.WaitGroup
 	prepared.Add(*conns)
 	var started time.Time
@@ -144,18 +150,29 @@ func main() {
 				}
 			}
 			prepared.Done()
-			if *hold > 0 {
-				log.Printf("conn %d: statements prepared, holding %s", w, *hold)
-				time.Sleep(*hold)
-			}
 			prepared.Wait()
-			startOnce.Do(func() { started = time.Now() })
+			startOnce.Do(func() {
+				if *startFile != "" {
+					log.Print("all connections prepared; waiting for release")
+					if err := awaitRelease(*startFile, *hold); err != nil {
+						log.Fatal(err)
+					}
+				} else if *hold > 0 {
+					log.Printf("all connections prepared, holding %s", *hold)
+					time.Sleep(*hold)
+				}
+				started = time.Now()
+			})
 			r := rand.New(rand.NewSource(time.Now().UnixNano() + int64(w)))
 			deadline := time.Now().Add(*duration)
 			next := time.Now()
 			for time.Now().Before(deadline) {
 				if interval > 0 {
 					next = next.Add(interval)
+					if !next.Before(deadline) {
+						time.Sleep(time.Until(deadline))
+						break
+					}
 					if d := time.Until(next); d > 0 {
 						time.Sleep(d)
 					}
@@ -173,6 +190,38 @@ func main() {
 	finished := time.Now()
 	after := globalStatus(ctx, db)
 	report(cfg, *mode, version, cipher, statements, stats, started, finished, before, after)
+}
+
+func executionInterval(input string, conns int) (time.Duration, error) {
+	qps, err := strconv.ParseFloat(input, 64)
+	if err != nil || conns < 1 || math.IsNaN(qps) || math.IsInf(qps, 0) || qps < 0 {
+		return 0, fmt.Errorf("invalid -qps or -conns")
+	}
+	if qps == 0 {
+		significand, _, _ := strings.Cut(strings.ToLower(input), "e")
+		if strings.Trim(significand, "+-.0") != "" {
+			return 0, fmt.Errorf("QPS underflows timer range")
+		}
+		return 0, nil
+	} // Explicit unlimited mode in the standalone generator.
+	ns := float64(conns) * float64(time.Second) / qps
+	if ns < 1 || ns >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("QPS outside representable timer range")
+	}
+	return time.Duration(ns), nil
+}
+
+func awaitRelease(path string, hold time.Duration) error {
+	deadline := time.Now().Add(hold)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("restart hold expired before release")
 }
 
 func config(dsn, user, network, addr, dbName, tlsMode string) (*mysql.Config, error) {
