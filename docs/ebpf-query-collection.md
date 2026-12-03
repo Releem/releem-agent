@@ -34,7 +34,7 @@ Log lines start with `Query collection:`.
 |---|---|---|
 | Latency histogram of all statements (`DB.Metrics.QueriesHistogram`, every minute) | every `COM_QUERY` and `COM_STMT_EXECUTE`, from the first request read to the first response write | `events_statements_histogram_global` (MySQL 8.0+) |
 | Prepared statements in `DB.Queries` (every minute: calls, avg, sum) | per digest, from eBPF | — |
-| Prepared statements in `DB.Queries` (hourly: all columns) | calls/time/first/last seen from eBPF, `SUM_*` from `prepared_statements_instances`, slowest execution of the hour with its parameters as `query_text` | — |
+| Prepared statements in `DB.Queries` (hourly: all columns) | calls/time/first/last seen from eBPF, cumulative errors observed by eBPF, slowest execution of the hour with its parameters as `query_text` | — |
 | Regular statements | performance_schema, unchanged | performance_schema, unchanged |
 
 Prepared rows use `query_id = "prepared_" + 16 hex digits` (FNV-1a 64 of the

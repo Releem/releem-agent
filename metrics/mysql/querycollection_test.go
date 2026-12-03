@@ -52,7 +52,7 @@ func TestPreparedDigestFilterAndRows(t *testing.T) {
 		t.Error("no filter without eBPF")
 	}
 	// Without eBPF no prepared rows are produced and the database is not queried.
-	if rows := querycollect.PreparedRowsHourly(context.Background(), nil, t.Logf); rows != nil {
+	if rows := querycollect.PreparedRowsHourly(); rows != nil {
 		t.Errorf("performance_schema mode: got %d prepared rows, want none", len(rows))
 	}
 

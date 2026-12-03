@@ -234,16 +234,14 @@ func TestHourlyRowsShape(t *testing.T) {
 	a.run(prepareEvents(1, 1, "select * from t where id = ?")...)
 	a.run(execEvents(1, 1, 3, time.Millisecond, 0)...)
 	rows := a.Rows(true)
-	psi := map[uint64]*PreparedInstance{rows[0].Key: {Sums: make([]uint64, len(SumColumns))}}
-	psi[rows[0].Key].Sums[5] = 77 // SUM_ROWS_EXAMINED
-	out := HourlyRows(rows, psi)
+	out := HourlyRows(rows)
 	v := out[0]
-	for _, k := range append([]string{"schema_name", "query_id", "query", "query_text", "calls", "avg_time_us", "sum_time_us", "FIRST_SEEN", "LAST_SEEN"}, SumColumns...) {
+	for _, k := range []string{"schema_name", "query_id", "query", "query_text", "calls", "avg_time_us", "sum_time_us", "FIRST_SEEN", "LAST_SEEN", "SUM_ERRORS"} {
 		if _, ok := v[k]; !ok {
 			t.Errorf("missing key %s", k)
 		}
 	}
-	if v["SUM_ROWS_EXAMINED"].(uint64) != 77 || v["calls"].(int) != 1 {
+	if v["SUM_ROWS_EXAMINED"] != nil || v["calls"].(int) != 1 {
 		t.Fatalf("values: %+v", v)
 	}
 	m := MinuteRows(rows)[0]

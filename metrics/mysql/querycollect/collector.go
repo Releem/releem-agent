@@ -52,22 +52,13 @@ func RunResolver(ctx context.Context, a *Aggregator, db func() *sql.DB, every ti
 	}
 }
 
-// PreparedRowsHourly returns the hourly prepared-statement rows from the eBPF
-// aggregator, with SUM_* counters from prepared_statements_instances. Without
-// eBPF it returns nil: prepared_statements_instances alone only shows
-// statements that are still allocated, with counters that drop when they are
-// closed, which is not usable as statistics.
-func PreparedRowsHourly(ctx context.Context, db *sql.DB, logf func(string, ...interface{})) []models.MetricGroupValue {
+// PreparedRowsHourly reports the cumulative counters observed by the tracer.
+func PreparedRowsHourly() []models.MetricGroupValue {
 	a := Active()
 	if a == nil {
 		return nil
 	}
-	psi, err := ReadPreparedInstances(ctx, db)
-	if err != nil {
-		logf("query collection: reading prepared_statements_instances failed: %v", err)
-		psi = nil
-	}
-	return HourlyRows(a.Rows(true), psi)
+	return HourlyRows(a.Rows(true))
 }
 
 // PreparedRowsMinute returns the per-minute prepared-statement rows of the
