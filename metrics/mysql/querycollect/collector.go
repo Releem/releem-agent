@@ -20,6 +20,9 @@ var active atomic.Pointer[Aggregator]
 // SetActive publishes the aggregator of a running eBPF tracer (nil stops it).
 func SetActive(a *Aggregator) { active.Store(a) }
 
+// ClearActive withdraws this tracer without clearing a later replacement.
+func ClearActive(a *Aggregator) { active.CompareAndSwap(a, nil) }
+
 // Active returns the aggregator of the running eBPF tracer, or nil when the
 // agent works from performance_schema only.
 func Active() *Aggregator { return active.Load() }

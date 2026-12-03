@@ -2,8 +2,11 @@ package mysql
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Releem/mysqlconfigurer/metrics/mysql/querycollect"
 	"github.com/Releem/mysqlconfigurer/models"
@@ -63,5 +66,35 @@ func TestPreparedDigestFilterAndRows(t *testing.T) {
 	}
 	if f := preparedDigestFilter(m96); !strings.Contains(f, "NOT LIKE 'EXECUTE %'") {
 		t.Errorf("filter %q", f)
+	}
+}
+
+func TestReaderFailureAndShutdownShareCleanup(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errs := make(chan error, 1)
+	releasing := make(chan struct{})
+	finished := make(chan struct{})
+	logged := make(chan struct{})
+	var releases atomic.Int32
+	stop := watchQueryTracer(ctx, errs, func() {
+		releases.Add(1)
+		close(releasing)
+		cancel()
+		<-finished
+	}, func(string, ...interface{}) { close(logged) })
+	errs <- errors.New("reader failed")
+	select {
+	case <-releasing:
+	case <-time.After(time.Second):
+		t.Fatal("reader did not stop collection")
+	}
+	stopped := make(chan struct{})
+	go func() { stop(); close(stopped) }()
+	close(finished)
+	<-stopped
+	<-logged
+	if releases.Load() != 1 {
+		t.Fatal(releases.Load())
 	}
 }

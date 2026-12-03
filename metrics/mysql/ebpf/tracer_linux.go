@@ -146,7 +146,7 @@ func Start(ctx context.Context, agg *querycollect.Aggregator, opt Options) (*Tra
 	t.rd = rd
 	ctx, t.cancel = context.WithCancel(ctx)
 	t.wg.Add(2)
-	go t.readLoop()
+	go t.readLoop(ctx)
 	go t.countersLoop(ctx)
 	return t, nil
 }
@@ -166,7 +166,7 @@ func (t *Tracer) Close() {
 	t.objs.Close()
 }
 
-func (t *Tracer) readLoop() {
+func (t *Tracer) readLoop(ctx context.Context) {
 	defer t.wg.Done()
 	var rec ringbuf.Record
 	for {
@@ -182,7 +182,7 @@ func (t *Tracer) readLoop() {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
 				break
 			}
-			if errors.Is(err, os.ErrClosed) {
+			if errors.Is(err, os.ErrClosed) && ctx.Err() != nil {
 				return
 			}
 			select {

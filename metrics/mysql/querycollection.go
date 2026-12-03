@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Releem/mysqlconfigurer/config"
@@ -56,20 +57,30 @@ func StartQueryCollection(logger logging.Logger, cfg *config.Config) func() {
 	querycollect.SetActive(agg)
 	logger.Infof("Query collection: eBPF tracer attached to mysqld pid %d", pid)
 
-	go querycollect.RunResolver(ctx, agg, func() *sql.DB { return models.DB }, 10*time.Second, logger.Warningf)
+	resolverDone := make(chan struct{})
+	go func() {
+		defer close(resolverDone)
+		querycollect.RunResolver(ctx, agg, func() *sql.DB { return models.DB }, 10*time.Second, logger.Warningf)
+	}()
+	return watchQueryTracer(ctx, tr.Err, func() {
+		querycollect.ClearActive(agg)
+		cancel()
+		tr.Close()
+		<-resolverDone
+	}, logger.Errorf)
+}
+
+func watchQueryTracer(ctx context.Context, errs <-chan error, release func(), logf func(string, ...interface{})) func() {
+	stop := sync.OnceFunc(release)
 	go func() {
 		select {
 		case <-ctx.Done():
-		case err := <-tr.Err:
-			logger.Errorf("Query collection: eBPF tracer stopped (%v); switching to performance_schema", err)
-			querycollect.SetActive(nil)
+		case err := <-errs:
+			stop()
+			logf("Query collection: eBPF tracer stopped (%v); switching to performance_schema", err)
 		}
 	}()
-	return func() {
-		querycollect.SetActive(nil)
-		cancel()
-		tr.Close()
-	}
+	return stop
 }
 
 // ebpfUnsupportedReason returns why eBPF collection cannot run here, or "".
