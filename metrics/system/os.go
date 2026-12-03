@@ -19,6 +19,7 @@ type OSMetricsGatherer struct {
 	logger        logging.Logger
 	debug         bool
 	configuration *config.Config
+	cpuSampler    hostCPUSampler
 }
 
 func NewOSMetricsGatherer(logger logging.Logger, configuration *config.Config) *OSMetricsGatherer {
@@ -185,23 +186,19 @@ func (OS *OSMetricsGatherer) GetMetrics(metrics *models.Metrics) error {
 	metricsMap["DiskIO"] = IOCountersArray
 	OS.logger.V(5).Info("IOCountersArray ", IOCountersArray)
 
-	// CPU load avarage
-	Avg, err := load.Avg()
+	cpuMetrics := models.MetricGroupValue{}
+	avg, err := load.Avg()
 	if err != nil {
 		OS.logger.Error(err)
-		metricsMap["CPU"] = models.MetricGroupValue{
-			"load1":  0,
-			"load5":  0,
-			"load15": 0,
-		}
 	} else {
-		metricsMap["CPU"] = StructToMap(Avg.String())
+		cpuMetrics["LoadAverage"] = avg
 	}
-	OS.logger.V(5).Info("Avg ", Avg)
-
-	// CpuUtilisation := float64(metrics.System.Metrics.CPU["load1"].(float64) / float64(info["CPU"].(models.MetricGroupValue)["Counts"].(int)))
-	// metrics.System.Metrics.CPU["CpuUtilisation"] = CpuUtilisation
-	// info["Cpu"] = models.MetricGroupValue{"CpuUtilisation": (info["Avg"].(models.MetricGroupValue)["load1"].(float64) / float64(info["Cpu"].(models.MetricGroupValue)["Counts"].(int)))}
+	utilization := models.MetricGroupValue{}
+	OS.cpuSampler.collect(utilization)
+	if len(utilization) > 0 {
+		cpuMetrics["CPUUtilization"] = utilization
+	}
+	metricsMap["CPU"] = cpuMetrics
 
 	//Calc iops read and write as io count / uptime
 	metricsMap["IOP"] = models.MetricGroupValue{"IOPRead": float64(readCount), "IOPWrite": float64(writeCount)}

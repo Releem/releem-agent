@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
@@ -17,13 +18,15 @@ import (
 )
 
 type AzureMySQLEnhancedMetricsGatherer struct {
-	logger        logging.Logger
-	debug         bool
-	subscription  string
-	resourceGroup string
-	serverName    string
-	credential    *azidentity.DefaultAzureCredential
-	configuration *config.Config
+	creditMu         sync.Mutex
+	lastCreditWindow time.Time
+	logger           logging.Logger
+	debug            bool
+	subscription     string
+	resourceGroup    string
+	serverName       string
+	credential       *azidentity.DefaultAzureCredential
+	configuration    *config.Config
 }
 
 type azureOSMetrics struct {
@@ -45,8 +48,11 @@ type azureOSMetrics struct {
 }
 
 type azureCPU struct {
-	Utilization float64 `json:"utilization"`
-	Total       float64 `json:"total"`
+	CreditsRemaining *float64 `json:"credits_remaining,omitempty"`
+	CreditsConsumed  *float64 `json:"credits_consumed,omitempty"`
+
+	Utilization *float64 `json:"utilization"`
+	Total       float64  `json:"total"`
 }
 
 type azureDiskIO struct {
@@ -123,7 +129,8 @@ func (azuremetrics *AzureMySQLEnhancedMetricsGatherer) GetMetrics(metrics *model
 	azuremetrics.logger.V(5).Info("Azure Database for MySQL server retrieved successfully")
 
 	resourceID := azuremetrics.serverResourceID(instance)
-	metricsData, err := azuremetrics.collectRecentMetrics(ctx, resourceID)
+	_, tier := azureServerSKU(instance)
+	metricsData, err := azuremetrics.collectRecentMetrics(ctx, resourceID, strings.EqualFold(tier, "Burstable"))
 	if err != nil {
 		azuremetrics.logger.Errorf("Failed to collect Azure metrics: %s", err)
 		return err
@@ -144,7 +151,7 @@ func (azuremetrics *AzureMySQLEnhancedMetricsGatherer) GetMetrics(metrics *model
 
 	metricsMap["Swap"] = parsedMetrics.Swap
 	metricsMap["DiskIO"] = parsedMetrics.DiskIO
-	metricsMap["CPU"] = parsedMetrics.CPU
+	metricsMap["CPU"] = models.MetricGroupValue{"CPUUtilization": parsedMetrics.CPU}
 
 	info["Host"] = models.MetricGroupValue{
 		"InstanceType":    "azure/mysql",
@@ -186,7 +193,19 @@ func (azuremetrics *AzureMySQLEnhancedMetricsGatherer) GetServer(ctx context.Con
 	return &response.Server, nil
 }
 
-func (azuremetrics *AzureMySQLEnhancedMetricsGatherer) collectRecentMetrics(ctx context.Context, resourceID string) (map[string]float64, error) {
+// Reserve one optional request per provider window, including concurrent reports.
+func (azuremetrics *AzureMySQLEnhancedMetricsGatherer) pollCredits(end time.Time) bool {
+	window := end.Truncate(15 * time.Minute)
+	azuremetrics.creditMu.Lock()
+	defer azuremetrics.creditMu.Unlock()
+	if !window.After(azuremetrics.lastCreditWindow) {
+		return false
+	}
+	azuremetrics.lastCreditWindow = window
+	return true
+}
+
+func (azuremetrics *AzureMySQLEnhancedMetricsGatherer) collectRecentMetrics(ctx context.Context, resourceID string, burstable bool) (map[string]float64, error) {
 	if resourceID == "" {
 		return nil, fmt.Errorf("azure mysql resource id is empty")
 	}
@@ -208,35 +227,44 @@ func (azuremetrics *AzureMySQLEnhancedMetricsGatherer) collectRecentMetrics(ctx 
 		return nil, err
 	}
 
-	aggregation := "Average,Total,Maximum"
-	interval := "PT1M"
-	metricNamesParam := strings.Join(metricNames, ",")
-	timespan := fmt.Sprintf("%s/%s", startTime.Format(time.RFC3339), endTime.Format(time.RFC3339))
-
-	response, err := client.List(ctx, resourceID, &armmonitor.MetricsClientListOptions{
-		Aggregation: &aggregation,
-		Interval:    &interval,
-		Metricnames: &metricNamesParam,
-		Timespan:    &timespan,
-	})
-	if err != nil {
+	results := make(map[string]float64)
+	read := func(names []string, start time.Time, interval, aggregation string) error {
+		metricNamesParam := strings.Join(names, ",")
+		timespan := fmt.Sprintf("%s/%s", start.Format(time.RFC3339), endTime.Format(time.RFC3339))
+		response, err := client.List(ctx, resourceID, &armmonitor.MetricsClientListOptions{
+			Aggregation: &aggregation, Interval: &interval, Metricnames: &metricNamesParam, Timespan: &timespan,
+		})
+		if err != nil {
+			return err
+		}
+		for _, metric := range response.Value {
+			if metric == nil || metric.Name == nil || metric.Name.Value == nil {
+				continue
+			}
+			name := *metric.Name.Value
+			key := getAzureKeyFromMetricName(name)
+			switch name {
+			case "cpu_credits_remaining":
+				key = "cpu.credits_remaining"
+			case "cpu_credits_consumed":
+				key = "cpu.credits_consumed"
+			}
+			if value, ok := latestAzureMetricValue(metric); ok && key != "" {
+				results[key] = value
+			}
+		}
+		return nil
+	}
+	if err := read(metricNames, startTime, "PT1M", "Average,Total,Maximum"); err != nil {
 		return nil, err
 	}
-
-	results := make(map[string]float64)
-	for _, metric := range response.Value {
-		if metric == nil || metric.Name == nil || metric.Name.Value == nil {
-			continue
-		}
-		key := getAzureKeyFromMetricName(*metric.Name.Value)
-		if key == "" {
-			continue
-		}
-		if value, ok := latestAzureMetricValue(metric); ok {
-			results[key] = value
+	if burstable && azuremetrics.pollCredits(endTime) {
+		// Credit gauges have a 15-minute grain. An optional gauge failure must
+		// not discard the ordinary host measurements.
+		if err := read([]string{"cpu_credits_remaining", "cpu_credits_consumed"}, endTime.Add(-30*time.Minute), "PT15M", "Average"); err != nil {
+			azuremetrics.logger.Warningf("Azure CPU credit metrics unavailable: %v", err)
 		}
 	}
-
 	return results, nil
 }
 
@@ -326,7 +354,9 @@ func (azuremetrics *AzureMySQLEnhancedMetricsGatherer) buildOSMetrics(instance *
 		DataDiskSizeGb: storageSizeGB,
 
 		CPU: azureCPU{
-			Utilization: getMetric("cpu.utilization", 0),
+			CreditsRemaining: optionalCPUValue(getMetric("cpu.credits_remaining", -1)),
+			CreditsConsumed:  optionalCPUValue(getMetric("cpu.credits_consumed", -1)),
+			Utilization:      optionalCPUValue(getMetric("cpu.utilization", -1)),
 		},
 
 		DiskIO: []azureDiskIO{

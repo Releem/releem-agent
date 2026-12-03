@@ -47,30 +47,30 @@ type osMetrics struct {
 	Version                    float64   `json:"version"            help:"The version of the OS metrics' stream JSON format."`
 	ServerlessDatabaseCapacity float64   `json:"serverlessDatabaseCapacity" help:"The current capacity of the instance, in ACUs."`
 
-	CPUUtilization    cpuUtilization    `json:"cpuUtilization"`
-	DiskIO            []diskIO          `json:"diskIO"`
-	FileSys           []fileSys         `json:"fileSys"`
-	LoadAverageMinute loadAverageMinute `json:"loadAverageMinute"`
-	Memory            memory            `json:"memory"`
-	Network           []network         `json:"network"`
-	ProcessList       []processList     `json:"processList"`
-	Swap              swap              `json:"swap"`
-	Tasks             RdsTasks          `json:"tasks"`
+	CPUUtilization    cpuUtilization     `json:"cpuUtilization"`
+	DiskIO            []diskIO           `json:"diskIO"`
+	FileSys           []fileSys          `json:"fileSys"`
+	LoadAverageMinute *loadAverageMinute `json:"loadAverageMinute"`
+	Memory            memory             `json:"memory"`
+	Network           []network          `json:"network"`
+	ProcessList       []processList      `json:"processList"`
+	Swap              swap               `json:"swap"`
+	Tasks             RdsTasks           `json:"tasks"`
 
 	// TODO Handle this: https://jira.percona.com/browse/PMM-3835
 	PhysicalDeviceIO []diskIO `json:"physicalDeviceIO"`
 }
 
 type cpuUtilization struct {
-	Guest  float64 `json:"guest"  help:"The percentage of CPU in use by guest programs."`
-	Idle   float64 `json:"idle"   help:"The percentage of CPU that is idle."`
-	Irq    float64 `json:"irq"    help:"The percentage of CPU in use by software interrupts."`
-	Nice   float64 `json:"nice"   help:"The percentage of CPU in use by programs running at lowest priority."`
-	Steal  float64 `json:"steal"  help:"The percentage of CPU in use by other virtual machines."`
-	System float64 `json:"system" help:"The percentage of CPU in use by the kernel."`
-	Total  float64 `json:"total"  help:"The total percentage of the CPU in use. This value includes the nice value."`
-	User   float64 `json:"user"   help:"The percentage of CPU in use by user programs."`
-	Wait   float64 `json:"wait"   help:"The percentage of CPU unused while waiting for I/O access."`
+	Guest  *float64 `json:"guest"  help:"The percentage of CPU in use by guest programs."`
+	Idle   *float64 `json:"idle"   help:"The percentage of CPU that is idle."`
+	Irq    *float64 `json:"irq"    help:"The percentage of CPU in use by software interrupts."`
+	Nice   *float64 `json:"nice"   help:"The percentage of CPU in use by programs running at lowest priority."`
+	Steal  *float64 `json:"steal"  help:"The percentage of CPU in use by other virtual machines."`
+	System *float64 `json:"system" help:"The percentage of CPU in use by the kernel."`
+	Total  *float64 `json:"total"  help:"The total percentage of the CPU in use. This value includes the nice value."`
+	User   *float64 `json:"user"   help:"The percentage of CPU in use by user programs."`
+	Wait   *float64 `json:"wait"   help:"The percentage of CPU unused while waiting for I/O access."`
 }
 
 //nolint:lll
@@ -336,7 +336,10 @@ func (awsrdsenhancedmetrics *AWSRDSEnhancedMetricsGatherer) GetMetrics(metrics *
 	awsrdsenhancedmetrics.logger.V(5).Info("DiskIO ", osMetrics.DiskIO)
 
 	// CPU load avarage
-	metricsMap["CPU"] = osMetrics.LoadAverageMinute //StructToMap(Avg.String())
+	metricsMap["CPU"] = models.MetricGroupValue{
+		"LoadAverage":    osMetrics.LoadAverageMinute,
+		"CPUUtilization": osMetrics.CPUUtilization,
+	}
 	awsrdsenhancedmetrics.logger.V(5).Info("CPU ", osMetrics.LoadAverageMinute)
 
 	info["Host"] = models.MetricGroupValue{
