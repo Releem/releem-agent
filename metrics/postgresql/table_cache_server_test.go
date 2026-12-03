@@ -131,6 +131,13 @@ func (s *pgTableCacheServer) serve(client net.Conn) {
 	s.mu.Lock()
 	s.opened = append(s.opened, database)
 	s.mu.Unlock()
+	s.fake.mu.Lock()
+	denied := s.fake.deniedDatabase == database
+	s.fake.mu.Unlock()
+	if denied {
+		_, _ = client.Write(pgTestMessage('E', []byte("SFATAL\x00C42501\x00Mpermission denied for database "+database+"\x00\x00")))
+		return
+	}
 	reply := pgTestMessage('R', []byte{0, 0, 0, 0}) // AuthenticationOk.
 	reply = append(reply, pgTestMessage('S', []byte("server_version\x0016.0\x00"))...)
 	reply = append(reply, pgTestMessage('Z', []byte{'I'})...)
@@ -223,7 +230,9 @@ func pgTestRows(rows driver.Rows) []byte {
 type pgTableCacheSQL struct {
 	mu                        sync.Mutex
 	tableQueries, statQueries int
+	deniedDatabase            string
 	failTables                bool
+	failTableScanQuery        int
 	failTableQuery            int
 	failStatisticsDatabase    string
 	userTableStatistics       bool
@@ -255,6 +264,12 @@ func (f *pgTableCacheSQL) query(database, q string) (driver.Rows, error) {
 		f.tableQueries++
 		if f.failTables || f.tableQueries == f.failTableQuery {
 			return nil, errors.New("table query unavailable")
+		}
+		if f.tableQueries == f.failTableScanQuery {
+			return &pgExplainRows{columns: []string{"table_type", "table_count", "total_size"}, rows: [][]driver.Value{
+				{"BASE TABLE", int64(2), int64(100)},
+				{"VIEW", int64(1), "invalid-size"},
+			}}, nil
 		}
 		if strings.Contains(q, "SELECT COUNT(*)") {
 			return nil, errors.New("unexpected standalone table count query")

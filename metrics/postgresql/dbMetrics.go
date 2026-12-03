@@ -267,17 +267,24 @@ func (g *DBMetricsConfigGatherer) GetMetrics(metrics *models.Metrics) error {
 	snapshot, present := g.tableSizeCache.Peek()
 	if g.refreshTables {
 		input := tablesize.InputFromMetrics(metrics, g.configuration, g.now())
+		var partial map[string]models.MetricGroupValue
 		result, err := g.tableSizeCache.GetOrRefresh(input, func() (map[string]models.MetricGroupValue, error) {
-			return g.collectTableSizes(metrics.DB.Metrics.Databases)
+			var collectErr error
+			partial, collectErr = g.collectTableSizes(metrics.DB.Metrics.Databases)
+			return partial, collectErr
 		})
 		if err != nil {
-			g.logger.Error(err)
-			return err
+			// Keep the report usable on first collection, but do not publish an
+			// empty size estimate when no database could be collected. Returning
+			// the refresh error to the cache keeps partial data out of it.
+			g.logger.Warningf("table size collection incomplete; reporting accessible databases without caching sizes: %v", err)
+			snapshot, present = partial, len(partial) > 0
+		} else {
+			if result.UsedStale {
+				g.logger.Warningf("using stale table size metrics after refresh error: %v", result.RefreshErr)
+			}
+			snapshot, present = result.Value, true
 		}
-		if result.UsedStale {
-			g.logger.Warningf("using stale table size metrics after refresh error: %v", result.RefreshErr)
-		}
-		snapshot, present = result.Value, true
 	}
 	if present {
 		metrics.DB.Metrics.Engine = snapshot
@@ -289,15 +296,27 @@ func (g *DBMetricsConfigGatherer) GetMetrics(metrics *models.Metrics) error {
 
 func (g *DBMetricsConfigGatherer) collectTableSizes(databases []string) (map[string]models.MetricGroupValue, error) {
 	snapshot := make(map[string]models.MetricGroupValue)
+	var failures []error
 	for i, database := range databases {
-		if err := g.collectDatabaseTableSizes(database, snapshot); err != nil {
-			return nil, err
+		// Merge only completed databases: a scan/stream error must not leak
+		// partly read aggregates into the report for accessible databases.
+		databaseSnapshot := make(map[string]models.MetricGroupValue)
+		if err := g.collectDatabaseTableSizes(database, databaseSnapshot); err != nil {
+			failures = append(failures, err)
+		} else {
+			for tableType, values := range databaseSnapshot {
+				if snapshot[tableType] == nil {
+					snapshot[tableType] = models.MetricGroupValue{"Table Number": uint64(0), "Total Size": uint64(0)}
+				}
+				snapshot[tableType]["Table Number"] = snapshot[tableType]["Table Number"].(uint64) + values["Table Number"].(uint64)
+				snapshot[tableType]["Total Size"] = snapshot[tableType]["Total Size"].(uint64) + values["Total Size"].(uint64)
+			}
 		}
 		if (i+1)%25 == 0 {
 			time.Sleep(3 * time.Second)
 		}
 	}
-	return snapshot, nil
+	return snapshot, errors.Join(failures...)
 }
 
 // collectDatabaseTableSizes adds one database's aggregates to snapshot. The

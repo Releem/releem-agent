@@ -109,7 +109,7 @@ func TestPGMetricsReusesPooledConnectionsAndContinuesAfterActivityError(t *testi
 	}
 }
 
-func TestPGTableSizesDiscardSnapshotAfterAggregateError(t *testing.T) {
+func TestPGTableSizesPreserveAccessibleDatabasesAfterAggregateError(t *testing.T) {
 	fake := &pgTableCacheSQL{failTableQuery: 2} // Aggregate query in the second database.
 	g := NewDBMetricsConfigGatherer(*logging.Init("pg-table-count-error", false, false, &bytes.Buffer{}), &config.Config{}, true, nil, nil)
 	newPGTableCacheServer(t, g.configuration, fake)
@@ -117,8 +117,8 @@ func TestPGTableSizesDiscardSnapshotAfterAggregateError(t *testing.T) {
 	if err == nil {
 		t.Fatal("aggregate error should be returned")
 	}
-	if value != nil {
-		t.Fatalf("aggregate failure returned a partial snapshot: %+v", value)
+	if tablesize.EngineTableCount(value) != 2 || value["BASE TABLE"]["Total Size"] != uint64(100) {
+		t.Fatalf("aggregate failure must preserve the completed database: %+v", value)
 	}
 	fake.setFailure(false, 0)
 	value, err = g.collectTableSizes([]string{"app", "archive"})
