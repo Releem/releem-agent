@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -64,7 +65,31 @@ func (r *awsApplyRepeater) ProcessMetrics(_ models.MetricContext, _ models.Metri
 	return "", nil
 }
 
+// panicReportTransport captures panic reports without contacting the Releem API.
+type panicReportTransport func(*http.Request) (*http.Response, error)
+
+func (f panicReportTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
 func TestApplyConfAwsRdsConvertsRecommendationRepeaterPanicToFailure(t *testing.T) {
+	// Sequential: the panic report goes through the shared default transport.
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	reportCalls := 0
+	var reportBody string
+	http.DefaultTransport = panicReportTransport(func(request *http.Request) (*http.Response, error) {
+		reportCalls++
+		if request.Method != http.MethodPost || request.URL.Path != "/v2/events/agent_errors_log" {
+			t.Errorf("panic report request = %s %s, want POST agent_errors_log", request.Method, request.URL)
+		}
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			return nil, err
+		}
+		reportBody = string(body)
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: request}, nil
+	})
 	client := mysqlApplyClient("instance-custom")
 	installAWSApplyTestDependencies(t, client, nil)
 
@@ -81,6 +106,9 @@ func TestApplyConfAwsRdsConvertsRecommendationRepeaterPanicToFailure(t *testing.
 	}
 	if client.describeInstanceCalls != 0 || client.describeClusterCalls != 0 {
 		t.Fatalf("ApplyConfAwsRds(repeater panic) discovery calls = instance %d cluster %d, want 0/0", client.describeInstanceCalls, client.describeClusterCalls)
+	}
+	if reportCalls != 1 || !strings.Contains(reportBody, "recommendation panic") {
+		t.Fatalf("ApplyConfAwsRds(repeater panic) reports = %d, body %q; want one captured panic report", reportCalls, reportBody)
 	}
 }
 
