@@ -10,6 +10,17 @@ import (
 	"testing"
 )
 
+func TestProcessStartTime(t *testing.T) {
+	pid := uint32(os.Getpid())
+	startTime, err := ProcessStartTime(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := ProcessStartTime(pid); err != nil || again != startTime {
+		t.Fatalf("ProcessStartTime(%d) = %d, %v; want stable start time %d", pid, again, err, startTime)
+	}
+}
+
 func TestHostPort(t *testing.T) {
 	for host, want := range map[string]uint16{
 		"localhost:51234":  51234,

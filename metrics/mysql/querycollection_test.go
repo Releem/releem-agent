@@ -98,3 +98,58 @@ func TestReaderFailureAndShutdownShareCleanup(t *testing.T) {
 		t.Fatal(releases.Load())
 	}
 }
+
+func TestQueryCollectionRefreshReattachesAfterDatabaseRestart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	first := queryTarget{pid: 42, startTime: 100}
+	restarted := queryTarget{pid: 42, startTime: 200}
+	target := first
+	var lookupErr error
+	finds, starts, stops := 0, 0, 0
+	collection := queryCollection{
+		find: func(context.Context) (queryTarget, error) {
+			finds++
+			return target, lookupErr
+		},
+		attach: func(_ context.Context, _ queryTarget) (*querycollect.Aggregator, func(), error) {
+			starts++
+			agg := querycollect.NewAggregator()
+			querycollect.SetActive(agg)
+			return agg, func() { querycollect.ClearActive(agg); stops++ }, nil
+		},
+		warnf: t.Logf,
+	}
+	t.Cleanup(collection.close)
+	check := func(wantFinds, wantStarts, wantStops int) {
+		t.Helper()
+		collection.refresh(ctx)
+		if finds != wantFinds || starts != wantStarts || stops != wantStops {
+			t.Fatalf("finds/starts/stops = %d/%d/%d, want %d/%d/%d", finds, starts, stops, wantFinds, wantStarts, wantStops)
+		}
+	}
+	check(1, 1, 0)
+	original := querycollect.Active()
+	check(2, 1, 0)
+	if querycollect.Active() != original {
+		t.Fatal("unchanged database lost its aggregator")
+	}
+	target = restarted
+	check(3, 2, 1)
+	if querycollect.Active() == nil || querycollect.Active() == original {
+		t.Fatal("restarted database did not get a fresh aggregator")
+	}
+	lookupErr = errors.New("database unavailable")
+	check(4, 2, 2)
+	if querycollect.Active() != nil {
+		t.Fatal("stale tracer still active")
+	}
+	lookupErr = nil
+	check(5, 3, 2)
+	// A fatal ring reader error clears the active aggregator.
+	querycollect.ClearActive(querycollect.Active())
+	check(6, 4, 3)
+	cancel()
+	collection.close()
+	check(6, 4, 4)
+}

@@ -285,8 +285,11 @@ make -C metrics/mysql/ebpf generate   # runs clang + bpf2go in Docker
 
 - Compressed connections, TLS connections without `ebpf_tls=true`, and TLS
   with a static or non-OpenSSL library are not parsed (counted as opaque).
-- If mysqld restarts (or its container is recreated), the tracer keeps
-  watching the old process; restart the agent.
+- The agent checks which mysqld serves its connection before each metrics
+  collection. After a database restart or container recreation it attaches
+  to the new process and starts a fresh set of eBPF counters. While the
+  process cannot be verified or attached, it collects from performance_schema
+  and retries at the next collection.
 - Time is measured to the first response packet; queueing in a thread pool
   before the first read is not included.
 - After an agent restart the cumulative eBPF counters start from zero.

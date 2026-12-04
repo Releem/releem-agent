@@ -322,8 +322,14 @@ func (programm *Programm) run() error {
 
 		// eBPF query collection runs only in the long-lived daemon mode.
 		if Mode.Name == "Configurations" && Mode.Type == "Default" {
-			stopQueryCollection := mysql.StartQueryCollection(logger, configuration)
+			queryCollection, stopQueryCollection := mysql.StartQueryCollection(logger, configuration)
 			defer stopQueryCollection()
+			if queryCollection != nil {
+				defaultGatherers := make([]models.MetricsGatherer, len(gatherers["default"])+1)
+				defaultGatherers[0] = queryCollection
+				copy(defaultGatherers[1:], gatherers["default"])
+				gatherers["default"] = defaultGatherers
+			}
 		}
 	}
 	return metrics.RunWorker(gatherers, repeaters, logger, configuration, Mode)

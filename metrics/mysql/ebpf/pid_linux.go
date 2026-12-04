@@ -6,13 +6,34 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"golang.org/x/sys/unix"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
+
+// ProcessStartTime returns the process start time in ticks since boot.
+func ProcessStartTime(pid uint32) (uint64, error) {
+	path := fmt.Sprintf("/proc/%d/stat", pid)
+	stat, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	// The command name in field 2 may contain spaces and parentheses.
+	end := strings.LastIndexByte(string(stat), ')')
+	if end < 0 {
+		return 0, fmt.Errorf("missing command name in %s", path)
+	}
+	fields := strings.Fields(string(stat[end+1:]))
+	const startTimeIndex = 22 - 3
+	if len(fields) <= startTimeIndex {
+		return 0, fmt.Errorf("missing start time in %s", path)
+	}
+	return strconv.ParseUint(fields[startTimeIndex], 10, 64)
+}
 
 // FindMysqldPIDForConn returns the pid of the local mysqld/mariadbd that
 // serves db.

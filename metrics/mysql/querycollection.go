@@ -19,19 +19,40 @@ import (
 	"github.com/hashicorp/go-version"
 )
 
-// StartQueryCollection starts eBPF query collection when it is enabled in
-// the configuration and supported on this host. Otherwise it logs why and
-// the agent keeps collecting from performance_schema. The returned function
-// stops the tracer.
-func StartQueryCollection(logger logging.Logger, cfg *config.Config) func() {
+type queryTarget struct {
+	pid       uint32
+	startTime uint64
+}
+
+type queryCollection struct {
+	mu        sync.Mutex
+	find      func(context.Context) (queryTarget, error)
+	attach    func(context.Context, queryTarget) (*querycollect.Aggregator, func(), error)
+	warnf     func(string, ...interface{})
+	target    queryTarget
+	active    *querycollect.Aggregator
+	stop      func()
+	lastError string
+}
+
+type queryCollectionGatherer func()
+
+func (g queryCollectionGatherer) GetMetrics(*models.Metrics) error {
+	g()
+	return nil
+}
+
+// StartQueryCollection starts the eBPF tracer and returns a gatherer that
+// checks its target before each metrics collection, plus a shutdown function.
+func StartQueryCollection(logger logging.Logger, cfg *config.Config) (models.MetricsGatherer, func()) {
 	noop := func() {}
 	if !cfg.EbpfQueryCollection {
 		logger.Info("Query collection: performance_schema (ebpf_query_collection is off)")
-		return noop
+		return nil, noop
 	}
-	if reason := ebpfUnsupportedReason(cfg, models.DB); reason != "" {
+	if reason := ebpfHostUnsupportedReason(cfg); reason != "" {
 		logger.Warningf("Query collection: eBPF is not available (%s); using performance_schema", reason)
-		return noop
+		return nil, noop
 	}
 	port, _ := strconv.Atoi(cfg.MysqlPort)
 	socket := ""
@@ -39,35 +60,118 @@ func StartQueryCollection(logger logging.Logger, cfg *config.Config) func() {
 		socket = cfg.MysqlHost
 		port = 0
 	}
-	findCtx, findCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	pid, err := ebpf.FindMysqldPIDForConn(findCtx, models.DB, port, socket)
-	findCancel()
-	if err != nil {
-		logger.Warningf("Query collection: eBPF is not available (%v); using performance_schema", err)
-		return noop
+	collection := &queryCollection{
+		find: func(ctx context.Context) (queryTarget, error) {
+			if models.DB == nil {
+				return queryTarget{}, fmt.Errorf("no database connection")
+			}
+			pid, err := ebpf.FindMysqldPIDForConn(ctx, models.DB, port, socket)
+			if err != nil {
+				return queryTarget{}, err
+			}
+			startTime, err := ebpf.ProcessStartTime(pid)
+			return queryTarget{pid: pid, startTime: startTime}, err
+		},
+		attach: func(ctx context.Context, target queryTarget) (*querycollect.Aggregator, func(), error) {
+			return attachQueryTracer(ctx, target, logger, cfg)
+		},
+		warnf: logger.Warningf,
 	}
-	agg := querycollect.NewAggregator()
 	ctx, cancel := context.WithCancel(context.Background())
-	tr, err := ebpf.Start(ctx, agg, ebpf.Options{PID: pid, ExcludePorts: excludedPorts(models.DB), TLS: cfg.EbpfTls, Logf: logger.Infof})
+	gatherer := queryCollectionGatherer(func() { collection.refresh(ctx) })
+	gatherer()
+	return gatherer, func() {
+		cancel()
+		collection.close()
+	}
+}
+
+func (c *queryCollection) refresh(ctx context.Context) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	findCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	target, err := c.find(findCtx)
+	cancel()
+	if err == nil && target == c.target && c.active != nil && querycollect.Active() == c.active {
+		return
+	}
+	c.stopActive()
+	if err == nil && ctx.Err() == nil {
+		c.active, c.stop, err = c.attach(ctx, target)
+		if err == nil {
+			c.target = target
+		}
+	}
+	if err != nil && ctx.Err() == nil {
+		if message := err.Error(); message != c.lastError {
+			c.warnf("Query collection: eBPF is not available (%s); using performance_schema", message)
+			c.lastError = message
+		}
+	} else {
+		c.lastError = ""
+	}
+}
+
+func (c *queryCollection) close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stopActive()
+}
+
+func (c *queryCollection) stopActive() {
+	if c.stop != nil {
+		c.stop()
+		c.stop = nil
+		c.active = nil
+	}
+}
+
+func attachQueryTracer(ctx context.Context, target queryTarget, logger logging.Logger, cfg *config.Config) (*querycollect.Aggregator, func(), error) {
+	db := models.DB
+	probeCtx, cancelProbe := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelProbe()
+	var v string
+	if err := db.QueryRowContext(probeCtx, "SELECT VERSION()").Scan(&v); err != nil {
+		return nil, nil, fmt.Errorf("reading the server version: %w", err)
+	}
+	if reason := unsupportedVersion(v); reason != "" {
+		return nil, nil, fmt.Errorf("%s", reason)
+	}
+	ports := excludedPorts(probeCtx, db)
+	if err := probeCtx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	agg := querycollect.NewAggregator()
+	ctx, cancel := context.WithCancel(ctx)
+	tr, err := ebpf.Start(ctx, agg, ebpf.Options{PID: target.pid, ExcludePorts: ports, TLS: cfg.EbpfTls, Logf: logger.Infof})
 	if err != nil {
 		cancel()
-		logger.Warningf("Query collection: starting eBPF failed (%v); using performance_schema", err)
-		return noop
+		return nil, nil, fmt.Errorf("starting eBPF: %w", err)
+	}
+	if startTime, err := ebpf.ProcessStartTime(target.pid); err != nil || startTime != target.startTime || ctx.Err() != nil {
+		cancel()
+		tr.Close()
+		return nil, nil, fmt.Errorf("mysqld pid %d is no longer available for eBPF collection", target.pid)
 	}
 	querycollect.SetActive(agg)
-	logger.Infof("Query collection: eBPF tracer attached to mysqld pid %d", pid)
+	logger.Infof("Query collection: eBPF tracer attached to mysqld pid %d", target.pid)
 
 	resolverDone := make(chan struct{})
 	go func() {
 		defer close(resolverDone)
-		querycollect.RunResolver(ctx, agg, func() *sql.DB { return models.DB }, 10*time.Second, logger.Warningf)
+		querycollect.RunResolver(ctx, agg, func() *sql.DB { return db }, 10*time.Second, logger.Warningf)
 	}()
-	return watchQueryTracer(ctx, tr.Err, func() {
+	stop := watchQueryTracer(ctx, tr.Err, func() {
 		querycollect.ClearActive(agg)
 		cancel()
 		tr.Close()
 		<-resolverDone
 	}, logger.Errorf)
+	return agg, stop, nil
 }
 
 func watchQueryTracer(ctx context.Context, errs <-chan error, release func(), logf func(string, ...interface{})) func() {
@@ -83,8 +187,8 @@ func watchQueryTracer(ctx context.Context, errs <-chan error, release func(), lo
 	return stop
 }
 
-// ebpfUnsupportedReason returns why eBPF collection cannot run here, or "".
-func ebpfUnsupportedReason(cfg *config.Config, db *sql.DB) string {
+// ebpfHostUnsupportedReason checks prerequisites that do not depend on the current mysqld.
+func ebpfHostUnsupportedReason(cfg *config.Config) string {
 	if !ebpf.Supported {
 		return ebpf.Check().Error()
 	}
@@ -93,16 +197,6 @@ func ebpfUnsupportedReason(cfg *config.Config, db *sql.DB) string {
 	}
 	if !isLocalHost(cfg.MysqlHost) {
 		return "mysql_host " + cfg.MysqlHost + " is not local"
-	}
-	if db == nil {
-		return "no database connection"
-	}
-	var v string
-	if err := db.QueryRow("SELECT VERSION()").Scan(&v); err != nil {
-		return "reading the server version failed: " + err.Error()
-	}
-	if reason := unsupportedVersion(v); reason != "" {
-		return reason
 	}
 	if err := ebpf.Check(); err != nil {
 		return err.Error()
@@ -153,17 +247,17 @@ func unsupportedVersion(full string) string {
 
 // excludedPorts are local ports of mysqld that do not speak the classic
 // protocol: X Protocol and Group Replication.
-func excludedPorts(db *sql.DB) []uint16 {
+func excludedPorts(ctx context.Context, db *sql.DB) []uint16 {
 	ports := []uint16{33060, 33061}
 	if db == nil {
 		return ports
 	}
 	var p sql.NullInt64
-	if err := db.QueryRow("SELECT @@mysqlx_port").Scan(&p); err == nil && p.Valid && p.Int64 > 0 && p.Int64 < 65536 {
+	if err := db.QueryRowContext(ctx, "SELECT @@mysqlx_port").Scan(&p); err == nil && p.Valid && p.Int64 > 0 && p.Int64 < 65536 {
 		ports = append(ports, uint16(p.Int64))
 	}
 	var addr sql.NullString
-	if err := db.QueryRow("SELECT @@group_replication_local_address").Scan(&addr); err == nil && addr.Valid {
+	if err := db.QueryRowContext(ctx, "SELECT @@group_replication_local_address").Scan(&addr); err == nil && addr.Valid {
 		if _, portStr, err := net.SplitHostPort(addr.String); err == nil {
 			if n, err := strconv.Atoi(portStr); err == nil && n > 0 && n < 65536 {
 				ports = append(ports, uint16(n))

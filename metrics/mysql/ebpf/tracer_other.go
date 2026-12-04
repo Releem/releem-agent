@@ -46,3 +46,6 @@ func FindMysqldPID(int, string) (uint32, error) { return 0, Check() }
 func FindMysqldPIDForConn(context.Context, *sql.DB, int, string) (uint32, error) {
 	return 0, Check()
 }
+
+// ProcessStartTime is unavailable on this platform.
+func ProcessStartTime(uint32) (uint64, error) { return 0, Check() }
