@@ -23,7 +23,7 @@
 #                      override it
 #   --restart-agent    prepare the statements, restart releem-agent, then
 #                      execute: checks statements prepared before the agent
-#                      started; use an isolated database workload (prepared_unknown)
+#                      started and recovered from performance_schema
 #
 # The ebpf-load binary is taken from the script's directory:
 # ebpf-load-$(uname -m) or ebpf-load. Build it with
@@ -214,6 +214,7 @@ done
 trap - EXIT INT TERM
 (( failed == 0 )) || exit 1
 all_ids=()
+visible_ids=()
 visible_total=0
 total=0
 for t in "${list[@]}"; do
@@ -227,7 +228,10 @@ for t in "${list[@]}"; do
     executions=$(sed -n 's/^total executions: //p' "$f")
     [[ "$executions" =~ ^[0-9]+$ ]] || exit 1
     total=$((total + executions))
-    if [[ "$t" != tls || "$ebpf_tls" == true ]]; then visible_total=$((visible_total + executions)); fi
+    if [[ "$t" != tls || "$ebpf_tls" == true ]]; then
+        visible_ids+=("$ids")
+        visible_total=$((visible_total + executions))
+    fi
 done
 
 window_start=$(sed -n 's/^window: *\([0-9-]* [0-9:]*\) .*/\1/p' "${out_dir}"/*.out 2>/dev/null | sort | head -1)
@@ -241,18 +245,19 @@ if [ "$restart_agent" = 1 ]; then
     end_epoch=$(date +%s)
     cat <<EOF
 
-Run after the final monitoring sample, on the isolated workload's sid.
-The fresh tracer starts at zero. Other prepared_unknown traffic or a second
-restart in this window invalidates the comparison. Set sid for this server.
+Run after the final monitoring sample. Set sid for this server.
+The fresh tracer starts at zero. Compare the recovered digests for this run.
+A second tracer restart in this window invalidates the comparison.
 
-SELECT observed, ${visible_total} AS expected, samples > 0 AND observed = expected AS matches
+SELECT sum(calls) AS observed, ${visible_total} AS expected, observed = expected AS matches
 FROM (
-    SELECT countIf(timestamp >= toDateTime('${window_start}', 'UTC')) AS samples,
-           toInt64(max(calls)) - toInt64(argMaxIf(calls, timestamp, timestamp < toDateTime('${window_start}', 'UTC'))) AS observed
+    SELECT query_id, max(calls) AS calls
     FROM releemdb.queries
-    WHERE sid = {sid:UInt32} AND query_id = 'prepared_unknown'
-      AND timestamp > toDateTime(${restart_epoch})
+    WHERE sid = {sid:UInt32}
+      AND query_id IN ($(IFS=,; echo "${visible_ids[*]}"))
+      AND timestamp >= toDateTime(${restart_epoch})
       AND timestamp <= toDateTime(${end_epoch}) + INTERVAL 2 MINUTE
+    GROUP BY query_id
 );
 EOF
     exit 0

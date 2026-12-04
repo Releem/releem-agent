@@ -122,27 +122,35 @@ func TestStatementKeepsPrepareSchema(t *testing.T) {
 	}
 }
 
-func TestPreExistingStatementCannotProvePrepareSchema(t *testing.T) {
+func TestPreExistingStatementRecoversFromPerformanceSchema(t *testing.T) {
 	a := newAggregator(fixedClock())
-	// No handshake, no PREPARE: the connection existed before the agent.
 	a.run(execEvents(20, 5, 3, 4*time.Millisecond, 0)...)
 	a.run(execEvents(20, 5, 8, 6*time.Millisecond, 0)...)
-	if len(a.Unresolved()) != 0 {
-		t.Fatal("pre-existing statement queued for resolution")
+	us := a.Unresolved()
+	if len(us) != 1 || len(us[0].StmtIDs) != 1 || us[0].StmtIDs[0] != 5 {
+		t.Fatalf("Unresolved() = %+v, want statement 5", us)
 	}
+	sql := "SELECT name FROM users WHERE id = ?"
+	a.ApplyResolutions([]Resolution{{Unresolved: us[0], Found: true, Schema: "shop", StmtTexts: map[uint32]string{5: sql}}})
+	a.run(execEvents(20, 5, 1, time.Millisecond, 0)...)
 	rows := a.Rows(true)
-	if len(rows) != 1 || rows[0].QueryID != "prepared_unknown" || rows[0].Calls != 2 || rows[0].Example != "" {
-		t.Fatalf("pre-existing prepare schema is unknown: %+v", rows)
+	if len(rows) != 1 || rows[0].QueryID != PreparedQueryID("shop", sql) || rows[0].Calls != 3 ||
+		rows[0].Example != "SELECT name FROM users WHERE id = 8" {
+		t.Fatalf("Rows() = %+v, want three calls attributed to shop with the slowest sample", rows)
 	}
-
 }
 
 func TestUnresolvedGoesToUnknownRow(t *testing.T) {
 	a := newAggregator(fixedClock())
 	a.run(execEvents(30, 9, 1, time.Millisecond, 0)...)
+	for i := 0; i < resolveAttempts; i++ {
+		// The connection exists, but Performance Schema has no text for this ID.
+		a.ApplyResolutions([]Resolution{{Unresolved: a.Unresolved()[0], Found: true, Schema: "shop"}})
+	}
+	a.run(execEvents(30, 9, 2, time.Millisecond, 0)...)
 	rows := a.Rows(false)
-	if len(rows) != 1 || rows[0].QueryID != QueryIDPrefix+"unknown" || rows[0].Calls != 1 {
-		t.Fatalf("rows: %+v", rows)
+	if len(rows) != 1 || rows[0].QueryID != QueryIDPrefix+"unknown" || rows[0].Calls != 2 || len(a.Unresolved()) != 0 {
+		t.Fatalf("unresolved statement should report two unknown calls without retrying: %+v", rows)
 	}
 }
 
@@ -151,7 +159,7 @@ func TestCloseAndOpaque(t *testing.T) {
 	a.run(Event{Type: EvHandshake, FD: 1, Payload: handshake("s")})
 	a.run(prepareEvents(1, 1, "select ?")...)
 	a.run(Event{Type: EvRequest, FD: 1, Payload: []byte{protocol.ComStmtClose, 1, 0, 0, 0}})
-	a.run(execEvents(1, 1, 1, time.Millisecond, 0)...) // unknown again after close
+	a.run(execEvents(1, 1, 1, time.Millisecond, 1)...) // execution fails after close
 	if rows := a.Rows(false); len(rows) != 1 || rows[0].QueryID != "prepared_unknown" {
 		t.Fatal("closed statement must be forgotten")
 	}

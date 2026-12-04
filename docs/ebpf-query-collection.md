@@ -90,8 +90,11 @@ rows are sent as usual without eBPF and dropped while eBPF runs.
   client that connects, runs a few statements and quits) is still parsed.
 - `metrics/mysql/querycollect`: per-connection state, digest table,
   histograms, payload rows. Digest identity uses the database at PREPARE.
-  Incomplete templates can be recovered from performance_schema. Executions
-  whose prepare-time database cannot be established go to `prepared_unknown`.
+  Incomplete templates can be recovered from performance_schema. If PREPARE
+  was missed, the agent recovers the template and uses the connection's
+  current database from performance_schema. This can differ from the
+  prepare-time database if the application switched databases. Executions
+  whose text or database cannot be recovered go to `prepared_unknown`.
 
 ## TLS connections
 

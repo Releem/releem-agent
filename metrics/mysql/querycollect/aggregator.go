@@ -58,14 +58,15 @@ const QueryIDPrefix = "prepared_"
 type connKey struct{ pid, fd uint32 }
 
 type stmt struct {
-	known     bool
-	text      []byte // original PREPARE text
-	digest    string
-	numParams int
-	types     []protocol.ParamType
-	longData  bool
+	known         bool
+	text          []byte // original PREPARE text
+	digest        string
+	numParams     int
+	types         []protocol.ParamType
+	longData      bool
+	missedPrepare bool
 
-	// Empty schema means the prepare-time database is unknown.
+	// Empty schema means the database is unknown.
 	schema      string
 	schemaEpoch uint64
 	key         uint64
@@ -293,9 +294,12 @@ func (a *Aggregator) request(k connKey, ev Event) {
 		return
 	case protocol.ComStmtSendLongData:
 		if id, ok := protocol.StmtID(ev.Payload); ok {
-			if s := c.stmts[id]; s != nil {
-				s.longData = true
+			s := c.stmts[id]
+			if s == nil {
+				s = &stmt{missedPrepare: true, schemaEpoch: c.schemaEpoch}
+				c.stmts[id] = s
 			}
+			s.longData = true
 		}
 		return
 	case protocol.ComQuit:
@@ -388,13 +392,28 @@ func (a *Aggregator) execute(c *conn, ev Event, req []byte, failed bool, now tim
 		id, _ = protocol.StmtID(req)
 	}
 	s := c.stmts[id]
-	if s == nil || (s.schema == "" && s.schemaEpoch != c.schemaEpoch) {
-		// A later thread-schema lookup cannot recover the database at PREPARE.
-		if s != nil {
-			a.flushPending(c, s, true)
-			s.longData = false
-		}
+	if s == nil && failed {
+		// A failed execution with no known statement may refer to a closed ID.
 		a.special(unknownKey).st.add(ev.DurationNs, failed, now)
+		return
+	}
+	if s == nil {
+		s = &stmt{missedPrepare: true, schemaEpoch: c.schemaEpoch}
+		c.stmts[id] = s
+	}
+	if (s.schema == "" && s.schemaEpoch != c.schemaEpoch) || (!s.known || s.schema == "") && s.attempts >= resolveAttempts {
+		a.flushPending(c, s, true)
+		s.longData = false
+		a.special(unknownKey).st.add(ev.DurationNs, failed, now)
+		return
+	}
+	if s.missedPrepare && !s.known {
+		s.pending.add(ev.DurationNs, failed, now)
+		if !s.longData && !c.pendingTruncated && len(req) > 0 && ev.DurationNs > s.slowRawNs {
+			s.slowRawNs = ev.DurationNs
+			s.slowRaw = append(s.slowRaw[:0], req...)
+		}
+		s.longData = false
 		return
 	}
 	var entry *entry
@@ -556,11 +575,17 @@ func (a *Aggregator) ApplyResolutions(rs []Resolution) {
 			if c.stmts[id] != s {
 				continue
 			}
-			if s.schema == "" && s.schemaEpoch == c.schemaEpoch && c.schemaKnown {
+			if s.missedPrepare && s.schema == "" && s.schemaEpoch == c.schemaEpoch && r.schemaEpoch == c.schemaEpoch && r.Found {
+				// Performance Schema exposes the connection's current database.
+				s.schema = schemaOrNull(r.Schema)
+			} else if !s.missedPrepare && s.schema == "" && s.schemaEpoch == c.schemaEpoch && c.schemaKnown {
 				s.schema = c.schema
 			}
 			if text := r.StmtTexts[id]; !s.known && len(text) > 0 && len(text) <= maxStmtText {
 				a.setText(s, []byte(text))
+				if s.missedPrepare {
+					s.numParams = digest.CountPlaceholders(s.text)
+				}
 			}
 			if s.known && s.schema != "" {
 				a.flushPending(c, s, false)

@@ -59,11 +59,11 @@ MOCK
     [ ! -e "$TMPDIR/rate.tcp" ]
 }
 
-@test "restart releases every transport after readiness and prints scoped unknown delta" {
+@test "restart releases every transport after readiness and prints scoped digest comparison" {
     run bash "$TMPDIR/run.sh" --restart-agent -t tcp,tls
     [ "$status" -eq 0 ]
     [ -e "$TMPDIR/executed.tcp" ] && [ -e "$TMPDIR/executed.tls" ]
-    [[ "$output" == *"query_id = 'prepared_unknown'"* && "$output" == *'5 AS expected'* ]]
+    [[ "$output" == *"query_id IN ('prepared_example')"* && "$output" == *'5 AS expected'* ]]
 }
 
 @test "failed restart cancels all workers before execution" {
