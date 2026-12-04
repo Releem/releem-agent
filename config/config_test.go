@@ -179,3 +179,32 @@ func TestLoadConfigFromStringPgMaxDatabaseConnections(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConfigFromStringEbpfQueryCollection(t *testing.T) {
+	logger := *logging.Init("config-test", true, false, io.Discard)
+
+	cfg, err := LoadConfigFromString("", logger)
+	if err != nil {
+		t.Fatalf("LoadConfigFromString() error = %v", err)
+	}
+	if cfg.EbpfQueryCollection {
+		t.Fatal("EbpfQueryCollection = true, want false by default")
+	}
+	cfg, err = LoadConfigFromString("ebpf_query_collection=true", logger)
+	if err != nil {
+		t.Fatalf("LoadConfigFromString() error = %v", err)
+	}
+	if !cfg.EbpfQueryCollection {
+		t.Fatal("EbpfQueryCollection = false, want true")
+	}
+	if cfg.EbpfTls {
+		t.Fatal("EbpfTls = true, want false by default")
+	}
+	cfg, err = LoadConfigFromString("ebpf_query_collection=true\nebpf_tls=true", logger)
+	if err != nil {
+		t.Fatalf("LoadConfigFromString() error = %v", err)
+	}
+	if !cfg.EbpfTls {
+		t.Fatal("EbpfTls = false, want true")
+	}
+}

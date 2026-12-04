@@ -693,6 +693,43 @@ ORDER BY nspname;"; then
     printf "\033[33m Rerun the installer after adding PostgreSQL schemas or objects so grants and search_path stay current.\033[0m\n"
 }
 
+function grant_mysql_performance_schema() {
+    local releem_mysql_account="$1" releem_ps_tables releem_ps_list existing_ps_tables ps_grants_sql ps_table
+                releem_ps_tables="events_statements_summary_by_digest table_io_waits_summary_by_index_usage file_summary_by_instance
+    events_statements_histogram_global events_statements_summary_global_by_event_name
+    socket_instances threads prepared_statements_instances events_statements_history setup_consumers"
+                releem_ps_list="'$(echo ${releem_ps_tables} | sed "s/ /','/g")'"
+                if existing_ps_tables=$(mysql_root_exec "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'performance_schema' AND TABLE_NAME IN (${releem_ps_list});" 2>/dev/null)
+                then
+                    existing_ps_tables=" $(echo "${existing_ps_tables}" | sed 1d | tr '\n' ' ') "
+                else
+                    for ps_table in ${releem_ps_tables}; do
+                        mysql_root_exec "GRANT SELECT ON performance_schema.${ps_table} TO ${releem_mysql_account};" ||
+                            printf 'Unable to grant SELECT on performance_schema.%s\n' "${ps_table}" >&2
+                    done
+                    return 0
+                fi
+                ps_grants_sql=""
+                for ps_table in ${releem_ps_tables}
+                do
+                    case "${existing_ps_tables}" in
+                        *" ${ps_table} "*)
+                            ps_grants_sql="${ps_grants_sql}GRANT SELECT ON performance_schema.${ps_table} TO ${releem_mysql_account};" ;;
+                        *)
+                            case "${ps_table}" in
+                                events_statements_summary_by_digest)
+                                    printf "\033[31m\n This database version is too old, and it doesn't collect SQL Queries Latency metrics. You will not see Latency on the Dashboard.\033[0m\n" ;;
+                                table_io_waits_summary_by_index_usage|file_summary_by_instance)
+                                    printf "\033[31m\n This database version is too old.\033[0m\n" ;;
+                            esac ;;
+                    esac
+                done
+                if [ -n "${ps_grants_sql}" ] && ! mysql_root_exec "${ps_grants_sql}"
+                then
+                    printf "\033[31m\n Error granting privileges on performance_schema tables.\033[0m\n"
+                fi
+}
+
 function create_mysql_user() {
     printf "\033[37m\n * Configuring the MySQL user for metrics collection.\033[0m\n"
     FLAG_SUCCESS=0
@@ -713,49 +750,38 @@ function create_mysql_user() {
             printf "\033[37m\n MySQL connection successful.\033[0m\n"
             RELEEM_MYSQL_LOGIN="releem"
             RELEEM_MYSQL_PASSWORD=$(cat /dev/urandom | tr -cd '%*)?@#~' | head -c2 ; cat /dev/urandom | tr -cd '%*)?@#~A-Za-z0-9%*)?@#~' | head -c16 ; cat /dev/urandom | tr -cd '%*)?@#~' | head -c2 )
-            mysql_root_exec "DROP USER '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}' ;" 2>/dev/null || true
-            mysql_root_exec "CREATE USER '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}' identified by '${RELEEM_MYSQL_PASSWORD}';"
-            mysql_root_exec "GRANT PROCESS ON *.* TO '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}';"
-            mysql_root_exec "GRANT REPLICATION CLIENT ON *.* TO '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}';"
-            mysql_root_exec "GRANT SHOW VIEW ON *.* TO '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}';"
-            mysql_root_exec "GRANT SELECT ON mysql.* TO '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}';"
+            releem_mysql_account="'${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}'"
+            mysql_root_exec "DROP USER ${releem_mysql_account};" 2>/dev/null || true
 
-            if mysql_root_exec "GRANT SELECT ON performance_schema.events_statements_summary_by_digest TO '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}';"
-            then
-                echo "Successfully GRANT" > /dev/null
-            else
-                printf "\033[31m\n This database version is too old, and it doesn't collect SQL Queries Latency metrics. You will not see Latency on the Dashboard.\033[0m\n"
-            fi
-            if mysql_root_exec "GRANT SELECT ON performance_schema.table_io_waits_summary_by_index_usage TO '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}';"
-            then
-                echo "Successfully GRANT" > /dev/null
-            else
-                printf "\033[31m\n This database version is too old.\033[0m\n"
-            fi   
-
-            if mysql_root_exec "GRANT SELECT ON performance_schema.file_summary_by_instance TO '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}';"
-            then
-                echo "Successfully GRANT" > /dev/null
-            else
-                printf "\033[31m\n This database version is too old.\033[0m\n"
-            fi      
-
-            if mysql_root_exec "GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}';" 2>/dev/null
-            then
-                echo "Successfully GRANT" > /dev/null
-            else
-                if mysql_root_exec "GRANT SUPER ON *.* TO '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}';"
-                then
-                    echo "Successfully GRANT" > /dev/null
-                else
-                    printf "\033[31m\n Error granting privileges to apply without restarting.\033[0m\n"
-                fi         
-            fi 
-
+            # The user and the privileges every server has, in one session.
+            create_user_sql="CREATE USER ${releem_mysql_account} identified by '${RELEEM_MYSQL_PASSWORD}';
+GRANT PROCESS, REPLICATION CLIENT, SHOW VIEW ON *.* TO ${releem_mysql_account};
+GRANT SELECT ON mysql.* TO ${releem_mysql_account};"
             if [ -n "$RELEEM_QUERY_OPTIMIZATION" ];
             then
-                mysql_root_exec "GRANT SELECT ON *.* TO '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}';"
-            fi        
+                create_user_sql="${create_user_sql}
+GRANT SELECT ON *.* TO ${releem_mysql_account};"
+            fi
+            mysql_root_exec "${create_user_sql}"
+
+            # performance_schema tables read by the agent: query latency,
+            # index and file usage, latency histogram, eBPF query collection
+            # (connection and prepared statement resolution), sample queries
+            # and statement consumers. Only the tables this server has are
+            # granted, in one session; missing ones mean an older server.
+            grant_mysql_performance_schema "${releem_mysql_account}"
+
+            # MariaDB and MySQL use different names for this optional privilege.
+            mysql_root_exec "GRANT CONNECTION ADMIN ON *.* TO ${releem_mysql_account};" >/dev/null 2>&1 ||
+                mysql_root_exec "GRANT CONNECTION_ADMIN ON *.* TO ${releem_mysql_account};" >/dev/null 2>&1 ||
+                true
+
+            # SYSTEM_VARIABLES_ADMIN (MySQL 8.0+) or SUPER, to apply without restarting.
+            if ! mysql_root_exec "GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO ${releem_mysql_account};" 2>/dev/null &&
+               ! mysql_root_exec "GRANT SUPER ON *.* TO ${releem_mysql_account};"
+            then
+                printf "\033[31m\n Error granting privileges to apply without restarting.\033[0m\n"
+            fi
 
             #$mysqlcmd  ${root_connection_string} --user=root --password=${RELEEM_MYSQL_ROOT_PASSWORD} -Be "GRANT SELECT, PROCESS,EXECUTE, REPLICATION CLIENT,SHOW DATABASES,SHOW VIEW ON *.* TO '${RELEEM_MYSQL_LOGIN}'@'${mysql_user_host}';"
             printf "\033[32m\n Created new user \`${RELEEM_MYSQL_LOGIN}\`\033[0m\n"
@@ -1558,11 +1584,9 @@ then
             printf "\033[31m Configured MySQL monitoring account was not found.\033[0m\n"
             exit 1
         fi
-        while IFS= read -r query; do
-            [ -z "$query" ] && continue
-            echo "${query}"
-            mysql_root_exec "${query}"
-        done <<< "${grant_privileges_sql}"
+        # One GRANT per account host, executed in one session.
+        echo "${grant_privileges_sql}"
+        mysql_root_exec "${grant_privileges_sql}"
     fi
     if [ -z "$query_optimization" ]; then
         echo "query_optimization=true" | $sudo_cmd tee -a $RELEEM_CONF_FILE
