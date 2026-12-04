@@ -161,14 +161,15 @@ type Aggregator struct {
 	conns   map[connKey]*conn
 	digests map[uint64]*entry
 
-	hist       sparseHist
-	histCount  uint64
-	histSumNs  uint64
-	opaque     map[connKey]struct{}
-	opaqueSeen uint64
-	tls        map[connKey]struct{}
-	lost       uint64
-	buf        []byte
+	hist            sparseHist
+	histCount       uint64
+	histSumNs       uint64
+	opaque          map[connKey]struct{}
+	opaqueSeen      uint64
+	tls             map[connKey]struct{}
+	lostCompletions uint64
+	lostRequests    uint64
+	buf             []byte
 }
 
 // NewAggregator returns an empty aggregator.
@@ -189,11 +190,11 @@ func newAggregator(now func() time.Time) *Aggregator {
 	}
 }
 
-// SetLostEvents records the number of executions the kernel saw but could
-// not deliver.
-func (a *Aggregator) SetLostEvents(n uint64) {
+// SetLostEvents records cumulative completion and request losses in the ring buffer.
+func (a *Aggregator) SetLostEvents(completions, requests uint64) {
 	a.mu.Lock()
-	a.lost = n
+	a.lostCompletions = completions
+	a.lostRequests = requests
 	a.mu.Unlock()
 }
 
@@ -656,6 +657,7 @@ type HistogramSnapshot struct {
 	Count             uint64
 	SumUs             uint64
 	LostEvents        uint64
+	LostRequestEvents uint64
 	OpaqueConnections uint64
 	TLSConnections    uint64
 	Since             time.Time
@@ -669,7 +671,8 @@ func (a *Aggregator) Histogram() HistogramSnapshot {
 		Buckets:           a.hist.export(),
 		Count:             a.histCount,
 		SumUs:             a.histSumNs / 1000,
-		LostEvents:        a.lost,
+		LostEvents:        a.lostCompletions,
+		LostRequestEvents: a.lostRequests,
 		OpaqueConnections: uint64(len(a.opaque)),
 		TLSConnections:    uint64(len(a.tls)),
 		Since:             a.since,

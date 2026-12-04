@@ -103,8 +103,9 @@ struct user_msghdr_min {
 #define WAKEUP_BYTES (4 << 20)
 
 #define CNT_COMPLETIONS 0
-#define CNT_DROPS 1
+#define CNT_COMPLETE_DROPS 1
 #define CNT_TLS_NOFD 2
+#define CNT_REQUEST_DROPS 3
 #define CNT_MAX 4
 
 struct conn_key {
@@ -319,8 +320,12 @@ static __always_inline void emit(struct conn_key *k, __u8 type, __u8 cmd, __u8 s
 	__u64 flags = BPF_RB_NO_WAKEUP;
 	if (bpf_ringbuf_query(&events, BPF_RB_AVAIL_DATA) > WAKEUP_BYTES)
 		flags = BPF_RB_FORCE_WAKEUP;
-	if (bpf_ringbuf_output(&events, e, size, flags) != 0 && type == EV_COMPLETE)
-		count(CNT_DROPS);
+	if (bpf_ringbuf_output(&events, e, size, flags) != 0) {
+		if (type == EV_COMPLETE)
+			count(CNT_COMPLETE_DROPS);
+		else if (type == EV_REQUEST)
+			count(CNT_REQUEST_DROPS);
+	}
 }
 
 static __always_inline int valid_cmd(__u8 cmd)

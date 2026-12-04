@@ -23,11 +23,12 @@ import (
 const Supported = true
 
 const (
-	pollInterval = 100 * time.Millisecond
-	evHeader     = 32
-	stExcluded   = 3
-	cntDrops     = 1
-	cntTLSNoFD   = 2
+	pollInterval     = 100 * time.Millisecond
+	evHeader         = 32
+	stExcluded       = 3
+	cntCompleteDrops = 1
+	cntTLSNoFD       = 2
+	cntRequestDrops  = 3
 )
 
 type bpfConnKey struct {
@@ -245,7 +246,7 @@ func (t *Tracer) countersLoop(ctx context.Context) {
 			return
 		case <-tick.C:
 		}
-		t.agg.SetLostEvents(t.counter(cntDrops))
+		t.agg.SetLostEvents(t.counter(cntCompleteDrops), t.counter(cntRequestDrops))
 		if n := t.counter(cntTLSNoFD); n > noFD {
 			t.opt.Logf("Query collection: %d TLS reads could not be matched to a socket", n-noFD)
 			noFD = n

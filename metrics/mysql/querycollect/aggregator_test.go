@@ -1,6 +1,7 @@
 package querycollect
 
 import (
+	"context"
 	"encoding/binary"
 	"strings"
 	"testing"
@@ -254,6 +255,21 @@ func TestBucketIndexMatchesPerformanceSchema(t *testing.T) {
 	}
 	if q := Quantile(h, 0.999); q < 47000 || q > 53000 {
 		t.Fatalf("p99.9 %f", q)
+	}
+}
+
+func TestQueriesHistogramReportsRequestAndCompletionLosses(t *testing.T) {
+	a := newAggregator(fixedClock())
+	SetActive(a)
+	t.Cleanup(func() { ClearActive(a) })
+	a.SetLostEvents(2, 5)
+
+	h, err := QueriesHistogram(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.LostEvents != 2 || h.LostRequestEvents != 5 {
+		t.Errorf("QueriesHistogram losses (completion, request) = (%d, %d), want (2, 5)", h.LostEvents, h.LostRequestEvents)
 	}
 }
 

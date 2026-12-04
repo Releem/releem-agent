@@ -85,6 +85,7 @@ func QueriesHistogram(ctx context.Context, db *sql.DB) (*models.QueriesHistogram
 		return &models.QueriesHistogram{
 			Source: ModeEBPF, Grid: HistogramGrid, Buckets: h.Buckets,
 			Count: h.Count, SumUs: h.SumUs, LostEvents: h.LostEvents,
+			LostRequestEvents: h.LostRequestEvents,
 			OpaqueConnections: h.OpaqueConnections, TLSConnections: h.TLSConnections,
 			Since: h.Since.Unix(),
 		}, nil

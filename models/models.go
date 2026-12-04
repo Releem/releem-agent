@@ -66,6 +66,7 @@ type QueriesHistogram struct {
 	Count             uint64            `json:"count"`
 	SumUs             uint64            `json:"sum_us"`
 	LostEvents        uint64            `json:"lost_events"`
+	LostRequestEvents uint64            `json:"lost_request_events,omitempty"`
 	OpaqueConnections uint64            `json:"opaque_connections"`
 	// TLSConnections are open TLS connections parsed through libssl uprobes.
 	TLSConnections uint64 `json:"tls_connections,omitempty"`

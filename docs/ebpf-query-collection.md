@@ -57,6 +57,11 @@ is [0, 10 us), bucket i starts at 10 us x 10^((i-1)/50). Counts are
 cumulative and sparse (`{"bucket": count}`), so histograms from eBPF and from
 `events_statements_histogram_global` can be merged by adding counts.
 
+In eBPF mode, `lost_events` counts completion events dropped by the ring
+buffer. `lost_request_events` counts dropped request events, which can leave
+an execution without the request data needed for attribution. Both counts
+are cumulative since the tracer started.
+
 Without eBPF, binary prepared statements are not reported on MySQL <= 9.5
 and MariaDB: `prepared_statements_instances` only shows statements that are
 still allocated, and its counters drop when they are closed. On MySQL 9.6+,
