@@ -127,9 +127,9 @@ struct conn {
 	__u8 bad_reads;
 	__u8 tls;
 	__u8 hdr_used;
- __u8 hdr[4];
- __u8 resp_used;
- __u8 resp[32]; // room for a verifier-bounded copy at a variable offset
+	__u8 hdr[4];
+	__u8 resp_used;
+	__u8 resp[32]; // room for a verifier-bounded copy at a variable offset
 };
 
 // Uprobe context: the user registers of the traced thread. Only the
@@ -188,7 +188,7 @@ struct read_args {
 	__u64 buf;
 	__u32 fd;
 	__u32 kind;
- __u64 count;
+	__u64 count;
 	__u64 enter_ts;
 };
 
@@ -292,7 +292,7 @@ static __always_inline void emit(struct conn_key *k, __u8 type, __u8 cmd, __u8 s
 	e->type = type;
 	e->cmd = cmd;
 	e->status = type == EV_COMPLETE ? status : 0;
- e->flags = type == EV_REQUEST && (status || n >= PAYLOAD_MAX);
+	e->flags = type == EV_REQUEST && (status || n >= PAYLOAD_MAX);
 	e->pid = k->pid;
 	e->fd = k->fd;
 	e->stmt_id = stmt_id;
@@ -365,8 +365,8 @@ static __always_inline void set_tls(struct conn *c, struct conn_key *k)
 		return;
 	c->tls = 1;
 	c->partial = 0;
- c->hdr_used = 0;
- c->resp_used = 0;
+	c->hdr_used = 0;
+	c->resp_used = 0;
 	c->remaining = 0;
 	c->pending = 0;
 	emit(k, EV_TLS, 0, 0, 0, 0, 0, 0, 0);
@@ -450,7 +450,7 @@ static __always_inline void handle_request(struct conn *c, struct conn_key *k, c
 	}
 
 	c->resp_used = 0;
- c->req_ts = ts;
+	c->req_ts = ts;
 	c->cmd = cmd;
 	c->pending = 1;
 	c->stmt_id = stmt_id;
