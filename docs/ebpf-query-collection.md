@@ -62,6 +62,12 @@ buffer. `lost_request_events` counts dropped request events, which can leave
 an execution without the request data needed for attribution. Both counts
 are cumulative since the tracer started.
 
+The eBPF compatibility workflow boots Linux 5.10, 6.1 and 6.12 on amd64
+and loads the embedded tracer before testing MySQL packet framing. To run
+the same check locally with QEMU, static BusyBox and cpio installed, use
+`bash tests/ebpf-trace/run-qemu.sh /path/to/vmlinuz 6.1`, with the expected
+major and minor version of the supplied kernel.
+
 Without eBPF, binary prepared statements are not reported on MySQL <= 9.5
 and MariaDB: `prepared_statements_instances` only shows statements that are
 still allocated, and its counters drop when they are closed. On MySQL 9.6+,
