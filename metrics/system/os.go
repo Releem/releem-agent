@@ -145,7 +145,7 @@ func (OS *OSMetricsGatherer) GetMetrics(metrics *models.Metrics) error {
 	var readCount, writeCount uint64
 	//:= make(models.MetricGroupValue)
 	PartitionCheck := make(map[string]int)
-	Partitions, err := disk.Partitions(false)
+	Partitions, err := disk.Partitions(true)
 	if err != nil {
 		OS.logger.Error(err)
 	}
