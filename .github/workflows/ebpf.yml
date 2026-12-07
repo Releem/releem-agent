@@ -1,0 +1,48 @@
+name: eBPF kernel compatibility
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ebpf.yml'
+      - 'go.mod'
+      - 'go.sum'
+      - 'metrics/mysql/**'
+      - 'tests/ebpf-trace/run-qemu.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  packet-framing:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { debian: bullseye, kernel: '5.10' }
+          - { debian: bookworm, kernel: '6.1' }
+          - { debian: trixie, kernel: '6.12' }
+    name: Linux ${{ matrix.kernel }} (amd64)
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Install QEMU tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox-static cpio qemu-system-x86
+      - name: Download Debian kernel
+        env:
+          DEBIAN_SUITE: ${{ matrix.debian }}
+        run: |
+          curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+            "https://deb.debian.org/debian/dists/${DEBIAN_SUITE}/main/installer-amd64/current/images/netboot/debian-installer/amd64/linux" \
+            --output "${RUNNER_TEMP}/ebpf-vmlinuz"
+      - name: Boot the kernel and run the tracer test
+        env:
+          KERNEL_VERSION: ${{ matrix.kernel }}
+        run: bash tests/ebpf-trace/run-qemu.sh "${RUNNER_TEMP}/ebpf-vmlinuz" "$KERNEL_VERSION"

@@ -15,6 +15,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs v1.89.3
 	github.com/aws/aws-sdk-go-v2/service/rds v1.130.3
 	github.com/aws/smithy-go v1.28.5
+	github.com/cilium/ebpf v0.22.0
 	github.com/go-sql-driver/mysql v1.10.1
 	github.com/google/logger v1.1.2
 	github.com/hashicorp/go-version v1.9.0
@@ -81,3 +82,5 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261012220534-4341edf3f941 // indirect
 	google.golang.org/grpc v1.84.0 // indirect
 )
+
+tool github.com/cilium/ebpf/cmd/bpf2go
