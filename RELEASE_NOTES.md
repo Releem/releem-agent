@@ -284,3 +284,13 @@
 - Updated the agent, installers, and management scripts to 1.26.2.
 
 **Upgrade note:** PostgreSQL queries use new Releem IDs in this release. After upgrading, query history is recorded under the new IDs; existing history remains under the previous IDs. Statistics from different database users remain combined.
+
+## 1.26.3
+
+- Added optional eBPF collection for local MySQL, Percona Server, and MariaDB on Linux. It captures binary prepared statements and query latency and automatically reconnects after a database restart.
+- Improved CPU reporting for local hosts, Amazon RDS, Azure Database for MySQL, and Google Cloud SQL. Unavailable CPU readings are reported separately from measured zero usage.
+- Expanded local filesystem monitoring to include all mounted filesystems.
+- Kept PostgreSQL table-size reporting available when some databases cannot be accessed.
+- Added a clear startup error when an Amazon RDS instance is still starting up and has no endpoint.
+
+**Upgrade note:** eBPF collection is off by default. Set `ebpf_query_collection=true` on a [supported Linux host](https://docs.releem.com/recommendations/query-optimization/ebpf-query-collection) to enable it. The agent falls back to Performance Schema when eBPF is unavailable. Tracing TLS connections requires the separate `ebpf_tls=true` setting.
